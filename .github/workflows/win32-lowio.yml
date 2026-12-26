@@ -94,7 +94,7 @@ jobs:
           $arch = (Get-ChildItem .ext -Directory | Where-Object { Test-Path "$($_.FullName)/-test-/win32/lowio.so" }).FullName
           if (!$arch) { throw "missing lowio test extension" }
           $env:RUBYLIB = "$pwd;$pwd/.ext/common;$arch;$root/src/tool/lib;$root/src/lib"
-          & $env:RUBY -rsocket -rfcntl -r-test-/win32/lowio -e 'puts RUBY_DESCRIPTION; p RbConfig::CONFIG.values_at("CC","arch"); abort unless RUBY_PLATFORM.match?(/mswin|mingw/)'
+          & $env:RUBY -rrbconfig -rsocket -rfcntl -r-test-/win32/lowio -e 'puts RUBY_DESCRIPTION; p RbConfig::CONFIG.values_at("CC","arch"); abort unless RUBY_PLATFORM.match?(/mswin|mingw/)'
           if ($LASTEXITCODE) { throw "Ruby failed to start or load extensions" }
           $files = [ordered]@{
             'ruby/test_win32_lowio.rb' = 10
