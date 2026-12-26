@@ -17,52 +17,22 @@ jobs:
       NoDefaultCurrentDirectoryInExePath: '1'
       EXTENSIONS: "socket,io/nonblock,io/console,fcntl,rbconfig/sizeof,etc,stringio,-test-/sanitizers,-test-/win32/lowio"
     steps:
+      - name: Use LF for the build scripts
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - name: Check out the patched tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: checkout
+          path: src
           persist-credentials: false
-      - name: Prepare Ruby 4.1.0 with the exact patched files
+      - name: Verify checkout and report Windows versions
+        timeout-minutes: 2
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $source = 'https://cache.ruby-lang.org/pub/ruby/4.1/ruby-4.1.0.tar.xz'
-          curl.exe -fsSL --retry 3 -o ruby.tar.xz $source
-          if ($LASTEXITCODE) { throw 'download failed' }
-          if ((Get-FileHash ruby.tar.xz).Hash -ne '8376efd7f7bc01d7ab3af91da06f84eac2116092a06f1d01123eef4c0aba0236') { throw 'archive hash mismatch' }
-          New-Item -ItemType Directory -Path src,build | Out-Null
-          tar.exe -xf ruby.tar.xz -C src --strip-components=1
-          if ($LASTEXITCODE) { throw 'unpack failed' }
-          $files = @(
-            'ext/-test-/win32/lowio/depend'
-            'ext/-test-/win32/lowio/extconf.rb'
-            'ext/-test-/win32/lowio/lowio.c'
-            'ext/io/console/console.c'
-            'ext/openssl/ossl_ssl.c'
-            'include/ruby/win32.h'
-            'io.c'
-            'io_buffer.c'
-            'process.c'
-            'test/-ext-/win32/test_lowio.rb'
-            'test/ruby/test_win32_lowio.rb'
-            'test/ruby/test_win32_stdio.rb'
-            'test/socket/test_win32_sockshare.rb'
-            'test/socket/test_win32_vfd.rb'
-            'win32/file.c'
-            'win32/file.h'
-            'win32/win32.c'
-          )
-          # git archive avoids Windows checkout line-ending conversion.
-          git -C checkout archive --format=tar --output=../overlay.tar HEAD -- @files
-          if ($LASTEXITCODE) { throw 'export failed' }
-          tar.exe -xf overlay.tar -C src
-          if ($LASTEXITCODE) { throw 'overlay failed' }
-          foreach ($f in $files) {
-            $expected = git -C checkout rev-parse "HEAD:$f"
-            $actual = git hash-object --no-filters "src/$f"
-            if ($LASTEXITCODE -or !$expected -or $actual -ne $expected) { throw "mismatch: $f" }
-            Write-Host "$actual  $f"
-          }
+          if ((git -C src rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'unexpected revision' }
+          git -C src diff --exit-code HEAD --
+          if ($LASTEXITCODE) { throw 'dirty checkout' }
+          New-Item -ItemType Directory -Path build | Out-Null
           (Get-Item "$env:SystemRoot/System32/ucrtbase.dll").VersionInfo.FileVersion
           [System.Environment]::OSVersion
       - name: Install base Ruby for MSVC
@@ -81,7 +51,7 @@ jobs:
           set MAKEFLAGS=l
           cl
           ruby -v
-          call ..\src\win32\configure.bat --disable-install-doc --disable-yjit --disable-zjit --without-gmp --without-git --with-ext="%EXTENSIONS%" || exit /b 1
+          call ..\src\win32\configure.bat --disable-install-doc --disable-yjit --disable-zjit --without-gmp --with-ext="%EXTENSIONS%" || exit /b 1
           nmake incs || exit /b 1
           nmake || exit /b 1
       - name: Install MinGW UCRT64
@@ -91,7 +61,12 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: git make ruby mingw-w64-ucrt-x86_64-gcc
+          install: git make ruby autoconf mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ragel
+      - name: Generate configure
+        if: matrix.toolchain == 'ucrt64'
+        shell: msys2 {0}
+        working-directory: src
+        run: ./autogen.sh --install
       - name: Compile with MinGW UCRT64
         if: matrix.toolchain == 'ucrt64'
         shell: msys2 {0}
