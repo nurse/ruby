@@ -139,8 +139,8 @@ io_buffer_storage_map_file(struct rb_io_buffer_storage *storage, int descriptor,
 {
     struct rb_io_buffer_view *buffer = &storage->view;
 #if defined(_WIN32)
-    HANDLE file = (HANDLE)_get_osfhandle(descriptor);
-    if (!file) rb_sys_fail("io_buffer_map_descriptor:_get_osfhandle");
+    HANDLE file = (HANDLE)rb_w32_get_osfhandle(descriptor);
+    if (file == INVALID_HANDLE_VALUE) rb_sys_fail("io_buffer_map_descriptor:rb_w32_get_osfhandle");
 
     DWORD protect = PAGE_READONLY, access = FILE_MAP_READ;
 

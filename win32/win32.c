@@ -40,6 +40,7 @@
 #include <ctype.h>
 
 #include <windows.h>
+#include <winternl.h>
 #include <winbase.h>
 #include <wincon.h>
 #include <share.h>
@@ -114,11 +115,6 @@ static char *w32_getenv(const char *name, UINT cp);
 #undef setsockopt
 #undef dup2
 
-#define _filbuf _fgetc_nolock
-#define _flsbuf _fputc_nolock
-#define enough_to_get(n) (--(n) >= 0)
-#define enough_to_put(n) (--(n) >= 0)
-
 #ifdef WIN32_DEBUG
 static char debug_flag = 0;
 #else
@@ -137,13 +133,12 @@ static const char debug_flag = 0;
         } \
     } while (0)
 
-#define TO_SOCKET(x)	_get_osfhandle(x)
+#define TO_SOCKET(x)	rb_w32_get_osfhandle(x)
 
 int rb_w32_reparse_symlink_p(const WCHAR *path);
 
 static int has_redirection(const char *, UINT);
 int rb_w32_wait_events(HANDLE *events, int num, DWORD timeout);
-static int rb_w32_open_osfhandle(intptr_t osfhandle, int flags);
 static int wstati128(const WCHAR *path, struct stati128 *st, BOOL lstat);
 VALUE rb_w32_conv_from_wchar(const WCHAR *wstr, rb_encoding *enc);
 int ruby_brace_glob_with_enc(const char *str, int flags, ruby_glob_func *func, VALUE arg, rb_encoding *enc);
@@ -399,7 +394,7 @@ flock(int fd, int oper)
     const asynchronous_func_t locker = flock_winnt;
 
     return rb_w32_asynchronize(locker,
-                              (VALUE)_get_osfhandle(fd), oper, NULL,
+                              (VALUE)rb_w32_get_osfhandle(fd), oper, NULL,
                               (DWORD)-1);
 }
 
@@ -623,6 +618,7 @@ init_env(void)
 }
 
 static void init_stdhandle(void);
+static void init_mode_probe(int fd);
 
 /* License: Ruby's */
 static void
@@ -657,8 +653,17 @@ rtc_error_handler(int e, const char *src, int line, const char *exe, const char 
 
 static CRITICAL_SECTION select_mutex;
 
+/* _dup creates an inheritable handle before we can clear its flags.
+ * Allow concurrent _dup calls. Exclude CreateProcessW and explicit
+ * _dup2 targets while temporary descriptors are in use. */
+static SRWLOCK inherit_lock = SRWLOCK_INIT;
+static BOOL (WINAPI *compare_object_handles)(HANDLE, HANDLE);
+typedef NTSTATUS (NTAPI *query_file_func)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+static query_file_func query_file;
+static intptr_t crt_public_handle(int fd);
 static CRITICAL_SECTION socklist_mutex;
 static st_table *socklist = NULL;
+static void vfd_free_table(void);
 
 static CRITICAL_SECTION conlist_mutex;
 static st_table *conlist = NULL;
@@ -722,12 +727,46 @@ exit_handler(void)
     FlsFree(uenvarea_key);
 }
 
+/* WSADuplicateSocket shares the nonblocking mode. Keep ordinary entries
+ * inline (low bit set), and allocate once per group on the first dup.
+ * All access to shared entries is protected by socklist_mutex. */
+struct shared_sockdata {
+    unsigned refs;
+    int flags;
+};
+
+#define INLINE_SOCKDATA(flags) (((st_data_t)(flags) << 1) | 1)
+
+static inline int
+sockdata_flags(st_data_t data)
+{
+    if (data & 1) return (int)(data >> 1);
+    return ((struct shared_sockdata *)data)->flags;
+}
+
+static void
+sockdata_release(st_data_t data)
+{
+    if (data & 1) return;
+    struct shared_sockdata *shared = (struct shared_sockdata *)data;
+    if (--shared->refs == 0) free(shared);
+}
+
+static int
+free_sockdata(st_data_t key, st_data_t data, st_data_t arg)
+{
+    sockdata_release(data);
+    return ST_CONTINUE;
+}
+
 /* License: Ruby's */
 static void
 vm_exit_handler(ruby_vm_t *vm)
 {
     EnterCriticalSection(&socklist_mutex);
+    vfd_free_table();
     if (socklist) {
+        st_foreach(socklist, free_sockdata, 0);
         st_free_table(socklist);
         socklist = NULL;
     }
@@ -791,20 +830,14 @@ StartSockets(void)
 #define GET_FLAGS(v)		((int)((v)&0xFFFF))
 
 /* License: Ruby's */
-static inline int
-socklist_insert(SOCKET sock, int flag)
+static void
+socklist_insert(SOCKET sock, int flags)
 {
-    int ret;
-
-    thread_exclusive(socklist) {
-        if (!socklist) {
-            socklist = st_init_numtable();
-            install_vm_exit_handler();
-        }
-        ret = st_insert(socklist, (st_data_t)sock, (st_data_t)flag);
+    if (!socklist) {
+        socklist = st_init_numtable();
+        install_vm_exit_handler();
     }
-
-    return ret;
+    st_insert(socklist, (st_data_t)sock, INLINE_SOCKDATA(flags));
 }
 
 /* License: Ruby's */
@@ -818,7 +851,7 @@ socklist_lookup(SOCKET sock, int *flagp)
         if (!socklist) continue;
         ret = st_lookup(socklist, (st_data_t)sock, &data);
         if (ret && flagp)
-            *flagp = (int)data;
+            *flagp = sockdata_flags(data);
     }
 
     return ret;
@@ -835,24 +868,161 @@ socklist_delete(SOCKET *sockp, int *flagp)
     thread_exclusive(socklist) {
         if (!socklist) continue;
         key = (st_data_t)*sockp;
-        if (flagp)
-            data = (st_data_t)*flagp;
         ret = st_delete(socklist, &key, &data);
         if (ret) {
             *sockp = (SOCKET)key;
             if (flagp)
-                *flagp = (int)data;
+                *flagp = sockdata_flags(data);
+            sockdata_release(data);
         }
     }
 
     return ret;
 }
 
+/*
+ * A SOCKET is not a CRT file. Keep the SOCKET in Ruby until closesocket,
+ * or until its owner asks us to unwrap it. The UCRT currently allocates
+ * descriptors 0..8191. Leave room for growth without using a sign bit
+ * (IO#fileno uses INT2FIX and select computes maxfd + 1).
+ *
+ * Ordinarily only high slots are in use. dup2 must preserve its target
+ * number, so a low slot may refer to a socket with a reserved CRT fd,
+ * and a high slot may own a real file descriptor. A missing low entry
+ * means identity, a missing high entry means EBADF.
+ */
+#define VFD_BASE RB_W32_VFD_BASE
+#define VFD_LIMIT (INT_MAX / 2)
+#define VFD_PAGE_SIZE 256
+
+struct w32_fd {
+    SOCKET sock;
+    int crt;
+};
+
+static const struct w32_fd empty_fd = { INVALID_SOCKET, -1 };
+static struct w32_fd **vfd_pages;
+static int vfd_npages;
+static int vfd_first = VFD_BASE;
+/* A backing fd for a reopened high descriptor must not also be usable
+ * through IO.for_fd or as the target of another dup2. */
+static bool vfd_hidden[VFD_BASE];
+
+/* All table changes, including reuse of freed numbers, take socklist_mutex.
+ * Never keep a pointer into a page after dropping the lock. */
+static struct w32_fd *
+vfd_slot(int fd, bool create)
+{
+    if (fd < 0 || fd >= VFD_LIMIT) return NULL;
+    int page = fd / VFD_PAGE_SIZE;
+    if (page >= vfd_npages) {
+        if (!create) return NULL;
+        int n = max(page + 1, vfd_npages * 2);
+        struct w32_fd **pages = realloc(vfd_pages, n * sizeof(*pages));
+        if (!pages) return NULL;
+        memset(pages + vfd_npages, 0, (n - vfd_npages) * sizeof(*pages));
+        vfd_pages = pages;
+        vfd_npages = n;
+    }
+    if (!vfd_pages[page]) {
+        if (!create) return NULL;
+        struct w32_fd *slots = malloc(VFD_PAGE_SIZE * sizeof(*slots));
+        if (!slots) return NULL;
+        for (int i = 0; i < VFD_PAGE_SIZE; i++) slots[i] = empty_fd;
+        vfd_pages[page] = slots;
+    }
+    return &vfd_pages[page][fd % VFD_PAGE_SIZE];
+}
+
+static bool
+vfd_used(const struct w32_fd *slot)
+{
+    return slot && (slot->sock != INVALID_SOCKET || slot->crt >= 0);
+}
+
+static struct w32_fd
+vfd_lookup(int fd)
+{
+    struct w32_fd result = empty_fd;
+    thread_exclusive(socklist) {
+        const struct w32_fd *slot = vfd_slot(fd, false);
+        if (vfd_used(slot)) result = *slot;
+        else if (fd >= 0 && fd < VFD_BASE && !vfd_hidden[fd]) result.crt = fd;
+    }
+    if (!vfd_used(&result)) errno = EBADF;
+    return result;
+}
+
+static int
+vfd_attach_socket(SOCKET sock, const int *flags, int minfd)
+{
+    int fd = -1;
+    thread_exclusive(socklist) {
+        int i = max(vfd_first, minfd);
+        while (i < VFD_LIMIT && vfd_used(vfd_slot(i, false))) i++;
+        struct w32_fd *slot = vfd_slot(i, true);
+        if (!slot) {
+            errno = i >= VFD_LIMIT ? EMFILE : ENOMEM;
+            continue;
+        }
+        if (flags) socklist_insert(sock, *flags);
+        slot->sock = sock;
+        if (minfd <= vfd_first) vfd_first = i + 1;
+        fd = i;
+    }
+    return fd;
+}
+
+static int
+vfd_open_socket(SOCKET sock, int flags, int minfd)
+{
+    return vfd_attach_socket(sock, &flags, minfd);
+}
+
+/* Remove the association before either native resource can be reused. */
+static struct w32_fd
+vfd_take(int fd)
+{
+    struct w32_fd old = empty_fd;
+    thread_exclusive(socklist) {
+        struct w32_fd *slot = vfd_slot(fd, false);
+        if (vfd_used(slot)) {
+            old = *slot;
+            *slot = empty_fd;
+            if (fd >= VFD_BASE && fd < vfd_first) vfd_first = fd;
+            if (old.sock != INVALID_SOCKET) socklist_delete(&old.sock, NULL);
+        }
+        else if (fd >= 0 && fd < VFD_BASE && !vfd_hidden[fd]) old.crt = fd;
+    }
+    if (!vfd_used(&old)) errno = EBADF;
+    return old;
+}
+
+static void
+vfd_free_table(void)
+{
+    for (int i = 0; i < vfd_npages; i++) free(vfd_pages[i]);
+    free(vfd_pages);
+    vfd_pages = NULL;
+    vfd_npages = 0;
+    vfd_first = VFD_BASE;
+    memset(vfd_hidden, 0, sizeof(vfd_hidden));
+}
+
+/* Only a file may reach lowio. Do not expose a low placeholder as a file. */
+static int
+vfd_file(int fd)
+{
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock == INVALID_SOCKET) return entry.crt;
+    errno = EBADF;
+    return -1;
+}
+
 # ifdef __MINGW32__
 #  define _CrtSetReportMode(type,mode) ((void)0)
 #  define _RTC_SetErrorFunc(func) ((void)0)
 # endif
-static void set_pioinfo_extra(void);
 static int w32_cmdvector(const WCHAR *, char ***, UINT, rb_encoding *);
 //
 // Initialization stuff
@@ -905,7 +1075,6 @@ rb_w32_sysinit(int *argc, char ***argv)
     _CrtSetReportMode(_CRT_ASSERT, 0);
     _set_invalid_parameter_handler(invalid_parameter);
     _RTC_SetErrorFunc(rtc_error_handler);
-    set_pioinfo_extra();
     /* RUBY_DEBUG=wer leaves unhandled exceptions to Windows Error Reporting,
      * so that it can write crash dumps. */
     SetErrorMode(SEM_FAILCRITICALERRORS|(ruby_w32_wer ? 0 : SEM_NOGPFAULTERRORBOX));
@@ -927,10 +1096,12 @@ rb_w32_sysinit(int *argc, char ***argv)
         rb_bug("FlsAlloc() for uenvarea_key fails");
     init_env();
 
-    init_stdhandle();
-
-    // Initialize Winsock
     StartSockets();
+    compare_object_handles = (BOOL (WINAPI *)(HANDLE, HANDLE))
+        get_proc_address("kernelbase.dll", "CompareObjectHandles", NULL);
+    query_file = (query_file_func)get_proc_address("ntdll.dll", "NtQueryInformationFile", NULL);
+    init_stdhandle();
+    init_mode_probe(fileno(stdin));
 
 #ifdef WIN32_DEBUG
     {
@@ -1114,7 +1285,10 @@ internal_cmd_match(const char *cmdname)
 SOCKET
 rb_w32_get_osfhandle(int fh)
 {
-    return _get_osfhandle(fh);
+    struct w32_fd entry = vfd_lookup(fh);
+    if (entry.sock != INVALID_SOCKET) return entry.sock;
+    if (entry.crt < 0) return INVALID_SOCKET;
+    return (SOCKET)crt_public_handle(entry.crt);
 }
 
 /* License: Ruby's */
@@ -1290,10 +1464,13 @@ CreateChild(struct ChildRecord *child, const WCHAR *cmd, const WCHAR *prog, HAND
     }
 
     RUBY_CRITICAL {
+        AcquireSRWLockExclusive(&inherit_lock);
         fRet = CreateProcessW(prog, (WCHAR *)cmd, &sa, &sa,
                               sa.bInheritHandle, dwCreationFlags, NULL, NULL,
                               &aStartupInfo, &aProcessInformation);
-        errno = map_errno(GetLastError());
+        DWORD error = GetLastError();
+        ReleaseSRWLockExclusive(&inherit_lock);
+        if (!fRet) errno = map_errno(error);
     }
 
     if (!fRet) {
@@ -2431,240 +2608,338 @@ rb_w32_closedir(DIR *dirp)
     return 0;
 }
 
-typedef struct {
-    union
-    {
-        FILE  _public_file;
-        char* _ptr;
-    };
-
-    char*            _base;
-    int              _cnt;
-    long             _flags;
-    long             _file;
-    int              _charbuf;
-    int              _bufsiz;
-    char*            _tmpfname;
-    CRITICAL_SECTION _lock;
-} vcruntime_file;
-#define FILE_COUNT(stream) ((vcruntime_file*)stream)->_cnt
-#define FILE_READPTR(stream) ((vcruntime_file*)stream)->_ptr
-#define FILE_FILENO(stream) ((vcruntime_file*)stream)->_file
-
-/* License: Ruby's */
-typedef char lowio_text_mode;
-typedef char lowio_pipe_lookahead[3];
-
-typedef struct {
-    CRITICAL_SECTION           lock;
-    intptr_t                   osfhnd;          // underlying OS file HANDLE
-    __int64                    startpos;        // File position that matches buffer start
-    unsigned char              osfile;          // Attributes of file (e.g., open in text mode?)
-    lowio_text_mode            textmode;
-    lowio_pipe_lookahead       _pipe_lookahead;
-
-    uint8_t unicode          : 1; // Was the file opened as unicode?
-    uint8_t utf8translations : 1; // Buffer contains translations other than CRLF
-    uint8_t dbcsBufferUsed   : 1; // Is the dbcsBuffer in use?
-    char    dbcsBuffer;           // Buffer for the lead byte of DBCS when converting from DBCS to Unicode
-} ioinfo;
-
 #if !defined _CRTIMP || defined __MINGW32__
 #undef _CRTIMP
 #define _CRTIMP __declspec(dllimport)
 #endif
 
-static ioinfo ** __pioinfo = NULL;
-#define IOINFO_L2E 6
-static inline ioinfo* _pioinfo(int);
+/*
+ * Keep CRT descriptors for files and pipes. The CRT owns the underlying
+ * HANDLE. Only the state needed to cross between Win32 and the CRT lives
+ * here. The caller passes a resolved CRT fd, never a virtual socket fd.
+ *
+ * The lock order is socklist (if needed), slots in numeric order, then
+ * position or inheritance. Do not take socklist during a blocking I/O.
+ */
+struct crt_file {
+    HANDLE handle;
+    HANDLE wrapped;             /* original retained until close or unwrap */
+    SRWLOCK *position;          /* shared by dup siblings of a disk file */
+    DWORD type;
+    bool overlapped_pipe;
+};
 
+struct crt_slot {
+    SRWLOCK lock;
+    struct crt_file file;
+};
 
-#define IOINFO_ARRAY_ELTS	(1 << IOINFO_L2E)
-#define _osfhnd(i)  (_pioinfo(i)->osfhnd)
-#define _osfile(i)  (_pioinfo(i)->osfile)
-#define rb_acrt_lowio_lock_fh(i)   EnterCriticalSection(&_pioinfo(i)->lock)
-#define rb_acrt_lowio_unlock_fh(i) LeaveCriticalSection(&_pioinfo(i)->lock)
+#define CRT_FD_LIMIT 8192
+static struct crt_slot crt_slots[CRT_FD_LIMIT];
+/* A reused index can serialize two unrelated disk files, but the lock
+ * remains valid after the first descriptor of a dup family is closed. */
+static SRWLOCK disk_positions[CRT_FD_LIMIT];
 
-static size_t pioinfo_extra = 0;	/* workaround for VC++8 SP1 */
+static bool
+crt_fd_in_range(int fd)
+{
+    if ((unsigned int)fd < CRT_FD_LIMIT) return true;
+    errno = EBADF;
+    return false;
+}
 
-/* License: Ruby's */
 static void
-set_pioinfo_extra(void)
+crt_forget(struct crt_file *file, bool detach)
 {
-#define FUNCTION_RET 0xc3 /* ret */
-#ifdef _DEBUG
-# define UCRTBASE "ucrtbased.dll"
-#else
-# define UCRTBASE "ucrtbase.dll"
-#endif
-    /* get __pioinfo addr with _isatty */
-    /*
-     * Why Ruby depends to _pioinfo is
-     * * to associate socket and fd: CRuby creates fd with dummy file handle
-     *   and set socket to emulate Unix-like behavior. Without __pioinfo
-     *   we need something which manages the fd number allocation
-     * * to implement overlapped I/O for Windows 2000/XP
-     * * to emulate fcntl(2)
-     *
-     * see also
-     * * https://bugs.ruby-lang.org/issues/11118
-     * * https://bugs.ruby-lang.org/issues/18605
-     */
-    char *p = (char*)get_proc_address(UCRTBASE, "_isatty", NULL);
-    /* _osfile(fh) & FDEV */
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-#define IS_INSN(pc, name) ((*(pc) & name##_mask) == name##_id)
-    const int max_num_inst = 500;
-    uint32_t *start = (uint32_t*)p;
-    uint32_t *end_limit = (start + max_num_inst);
-    uint32_t *pc = start;
-
-    if (!p) {
-        fprintf(stderr, "_isatty proc not found in " UCRTBASE "\n");
-        _exit(1);
-    }
-
-    /* end of function */
-    const uint32_t ret_id = 0xd65f0000;
-    const uint32_t ret_mask = 0xfffffc1f;
-    for(; pc < end_limit; pc++) {
-        if (IS_INSN(pc, ret)) {
-            break;
-        }
-    }
-    if (pc == end_limit) {
-        fprintf(stderr, "end of _isatty not found in " UCRTBASE "\n");
-        _exit(1);
-    }
-
-    /* pioinfo instruction mark */
-    const uint32_t adrp_id = 0x90000000;
-    const uint32_t adrp_mask = 0x9f000000;
-    const uint32_t add_id = 0x11000000;
-    const uint32_t add_mask = 0x7fc00000;
-    for(; pc > start; pc--) {
-        if (IS_INSN(pc, adrp) && IS_INSN(pc + 1, add)) {
-            break;
-        }
-    }
-    if(pc == start) {
-        fprintf(stderr, "pioinfo mark not found in " UCRTBASE "\n");
-        _exit(1);
-    }
-
-    /* We now point to instructions that load address of __pioinfo:
-     * adrp	x8, 0x1801d8000
-     * add	x8, x8, #0xdb0
-     * https://devblogs.microsoft.com/oldnewthing/20220809-00/?p=106955
-     * The last adrp/add sequence before ret is what we are looking for.
-     */
-    const uint32_t adrp_insn = *pc;
-    const uint32_t adrp_immhi = (adrp_insn & 0x00ffffe0) >> 5;
-    const uint32_t adrp_immlo = (adrp_insn & 0x60000000) >> (5 + 19 + 5);
-    const int64_t  adrp_sign  = (adrp_insn & 0x00800000) ? ~0x001fffff : 0;
-    /* imm = SignExtend(immhi:immlo:Zeros(12), 64) */
-    const int64_t adrp_imm = (adrp_sign | (adrp_immhi << 2) | adrp_immlo) << 12;
-    /* base = PC64<63:12>:Zeros(12) */
-    const uint64_t adrp_base = (uint64_t)pc & 0xfffffffffffff000;
-
-    const uint32_t add_insn = *(pc + 1);
-    const uint64_t add_imm = (add_insn & 0x3ffc00) >> (5 + 5);
-
-    __pioinfo = (ioinfo**)(adrp_base + adrp_imm + add_imm);
-#else /* _M_ARM64 */
-    char *pend = p;
-
-# ifdef _WIN64
-    int32_t rel;
-    char *rip;
-    /* add rsp, _ */
-#  define FUNCTION_BEFORE_RET_MARK "\x48\x83\xc4"
-#  define FUNCTION_SKIP_BYTES 1
-#  ifdef _DEBUG
-    /* lea rcx,[__pioinfo's addr in RIP-relative 32bit addr] */
-#   define PIOINFO_MARK "\x48\x8d\x0d"
-#  else
-    /* lea rdx,[__pioinfo's addr in RIP-relative 32bit addr] */
-#   define PIOINFO_MARK "\x48\x8d\x15"
-#  endif
-
-# else /* x86 */
-    /* pop ebp */
-#  define FUNCTION_BEFORE_RET_MARK "\x5d"
-    /* leave */
-#  define FUNCTION_BEFORE_RET_MARK_2 "\xc9"
-#  define FUNCTION_SKIP_BYTES 0
-    /* mov eax,dword ptr [eax*4+100EB430h] */
-#  define PIOINFO_MARK "\x8B\x04\x85"
-# endif
-    if (p) {
-        for (pend += 10; pend < p + 500; pend++) {
-            // find end of function
-            if ((memcmp(pend, FUNCTION_BEFORE_RET_MARK, sizeof(FUNCTION_BEFORE_RET_MARK) - 1) == 0
-# ifdef FUNCTION_BEFORE_RET_MARK_2
-                || memcmp(pend, FUNCTION_BEFORE_RET_MARK_2, sizeof(FUNCTION_BEFORE_RET_MARK_2) - 1) == 0
-# endif
-                ) &&
-                *(pend + (sizeof(FUNCTION_BEFORE_RET_MARK) - 1) + FUNCTION_SKIP_BYTES) == (char)FUNCTION_RET) {
-                // search backwards from end of function
-                for (pend -= (sizeof(PIOINFO_MARK) - 1); pend > p; pend--) {
-                    if (memcmp(pend, PIOINFO_MARK, sizeof(PIOINFO_MARK) - 1) == 0) {
-                        p = pend;
-                        goto found;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    fprintf(stderr, "unexpected " UCRTBASE "\n");
-    _exit(1);
-
-    found:
-    p += sizeof(PIOINFO_MARK) - 1;
-#ifdef _WIN64
-    rel = *(int32_t*)(p);
-    rip = p + sizeof(int32_t);
-    __pioinfo = (ioinfo**)(rip + rel);
-#else
-    __pioinfo = *(ioinfo***)(p);
-#endif
-#endif /* _M_ARM64 */
-    int fd;
-
-    fd = _open("NUL", O_RDONLY);
-    for (pioinfo_extra = 0; pioinfo_extra <= 64; pioinfo_extra += sizeof(void *)) {
-        if (_osfhnd(fd) == _get_osfhandle(fd)) {
-            break;
-        }
-    }
-    _close(fd);
-
-    if (pioinfo_extra > 64) {
-        /* not found, maybe something wrong... */
-        pioinfo_extra = 0;
-    }
+    if (!detach && file->wrapped) CloseHandle(file->wrapped);
+    memset(file, 0, sizeof(*file));
 }
 
-static inline ioinfo*
-_pioinfo(int fd)
+/* Handle values can be recycled behind our back by an extension.
+ * When available, check that the private fd still refers to the same
+ * kernel object as the original handle before exposing or closing it. */
+static bool
+crt_same_wrap(const struct crt_file *file, HANDLE handle)
 {
-    const size_t sizeof_ioinfo = sizeof(ioinfo) + pioinfo_extra;
-    return (ioinfo*)((char*)__pioinfo[fd >> IOINFO_L2E] +
-                     (fd & (IOINFO_ARRAY_ELTS - 1)) * sizeof_ioinfo);
+    return file->wrapped && file->handle == handle &&
+           (!compare_object_handles || compare_object_handles(handle, file->wrapped));
 }
 
-#define _set_osfhnd(fh, osfh) (void)(_osfhnd(fh) = osfh)
-#define _set_osflags(fh, flags) (_osfile(fh) = (flags))
+/* For an ordinary descriptor the public and CRT handles are identical.
+ * A wrapped descriptor exposes the original through the Ruby API. */
+static intptr_t
+crt_public_handle(int fd)
+{
+    if (!crt_fd_in_range(fd)) return -1;
+    struct crt_slot *slot = &crt_slots[fd];
+    AcquireSRWLockShared(&slot->lock);
+    intptr_t h = _get_osfhandle(fd);
+    if (h != -1 && h != -2 && crt_same_wrap(&slot->file, (HANDLE)h))
+        h = (intptr_t)slot->file.wrapped;
+    ReleaseSRWLockShared(&slot->lock);
+    return h;
+}
 
-#define FOPEN			0x01	/* file handle open */
-#define FEOFLAG			0x02	/* end of file has been encountered */
-#define FPIPE			0x08	/* file handle refers to a pipe */
-#define FNOINHERIT		0x10	/* file handle opened O_NOINHERIT */
-#define FAPPEND			0x20	/* file handle opened O_APPEND */
-#define FDEV			0x40	/* file handle refers to device */
-#define FTEXT			0x80	/* file handle is in text mode */
+static struct crt_file *
+crt_refresh(int fd)
+{
+    struct crt_file *file = &crt_slots[fd].file;
+    intptr_t handle = _get_osfhandle(fd);
+    if (handle == -1 || handle == -2) {
+        errno = EBADF;
+        return NULL;
+    }
+    /* A native extension can reuse both numbers. Recheck the type so a
+     * newly opened disk file never takes the overlapped pipe path. */
+    DWORD type = GetFileType((HANDLE)handle);
+    if (file->handle != (HANDLE)handle || file->type != type ||
+        (file->wrapped && !crt_same_wrap(file, (HANDLE)handle))) {
+        crt_forget(file, true);
+        file->handle = (HANDLE)handle;
+        file->type = type;
+        if (file->type == FILE_TYPE_DISK) file->position = &disk_positions[fd];
+    }
+    return file;
+}
+
+static struct crt_file *
+crt_acquire(int fd)
+{
+    if (!crt_fd_in_range(fd)) return NULL;
+    AcquireSRWLockExclusive(&crt_slots[fd].lock);
+    struct crt_file *file = crt_refresh(fd);
+    if (!file) ReleaseSRWLockExclusive(&crt_slots[fd].lock);
+    return file;
+}
+
+static void
+crt_release(int fd)
+{
+    ReleaseSRWLockExclusive(&crt_slots[fd].lock);
+}
+
+static void
+crt_register(int fd, bool overlapped_pipe, HANDLE wrapped)
+{
+    if (!crt_fd_in_range(fd)) return;
+    AcquireSRWLockExclusive(&crt_slots[fd].lock);
+    /* Always reset metadata on a known open. Windows can reuse both
+     * the CRT descriptor and the numerical value of a HANDLE. */
+    struct crt_file *file = &crt_slots[fd].file;
+    file->handle = (HANDLE)_get_osfhandle(fd);
+    file->type = GetFileType(file->handle);
+    file->position = file->type == FILE_TYPE_DISK ? &disk_positions[fd] : NULL;
+    file->overlapped_pipe = overlapped_pipe;
+    file->wrapped = wrapped;
+    crt_release(fd);
+}
+
+/* Consume an owned handle on both success and failure. */
+static int
+crt_adopt(HANDLE h, int flags, bool overlapped_pipe, HANDLE wrapped)
+{
+    int fd = _open_osfhandle((intptr_t)h, flags);
+    if (fd < 0) {
+        int error = errno;
+        CloseHandle(h);
+        errno = error;
+        return -1;
+    }
+    if (!crt_fd_in_range(fd)) {
+        _close(fd);
+        errno = EMFILE;
+        return -1;
+    }
+    crt_register(fd, overlapped_pipe, wrapped);
+    return fd;
+}
+
+static int
+crt_close_fd(int fd, bool detach)
+{
+    struct crt_file *file = crt_acquire(fd);
+    if (!file) return -1;
+    if (detach && !file->wrapped) {
+        crt_release(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    HANDLE h = file->wrapped ? file->wrapped : file->handle;
+    UnlockFile(h, 0, 0, LK_LEN, LK_LEN);
+    constat_delete(h);
+    int result = _close(fd);
+    if (result == 0) crt_forget(file, detach);
+    crt_release(fd);
+    return result;
+}
+
+/* For a CRT stream that is about to be closed by fclose or freopen. */
+static void
+crt_forget_stream(int fd)
+{
+    struct crt_file *file = crt_acquire(fd);
+    if (!file) return;
+    crt_forget(file, false);
+    crt_release(fd);
+}
+
+/* Some CRT versions report _O_WTEXT for an old _O_U8TEXT mode.
+ * Test on a disposable descriptor at startup. Never guess the encoding
+ * of a live stream and never keep a spare descriptor open. */
+static bool crt_mode_roundtrips;
+
+static void
+init_mode_probe(int fd)
+{
+#if defined(_O_U8TEXT) && defined(_O_U16TEXT) && defined(_O_WTEXT)
+    int saved = errno;
+    AcquireSRWLockShared(&inherit_lock);
+    int copy = _dup(fd);
+    if (copy >= 0) {
+        if (_setmode(copy, _O_U8TEXT) != -1 &&
+            _setmode(copy, O_BINARY) == _O_U8TEXT &&
+            _setmode(copy, _O_U16TEXT) == O_BINARY) {
+            int wide = _setmode(copy, O_BINARY);
+            crt_mode_roundtrips = (wide == _O_U16TEXT || wide == _O_WTEXT) &&
+                _setmode(copy, O_TEXT) == O_BINARY &&
+                _setmode(copy, O_BINARY) == O_TEXT;
+        }
+        _close(copy);
+    }
+    ReleaseSRWLockShared(&inherit_lock);
+    errno = saved;
+#endif
+}
+
+/* The caller owns the CRT slot lock. Observe changes made by external
+ * _setmode calls, including after a native _dup2. An exact round trip
+ * needs no spare fd. Restore a text mode before releasing the lock. */
+static int
+crt_text_mode(int fd)
+{
+    int saved = errno;
+    int mode;
+    if (crt_mode_roundtrips) {
+        mode = _setmode(fd, O_BINARY);
+        if (mode != -1 && mode != O_BINARY && _setmode(fd, mode) == -1)
+            return -1;
+    }
+    else {
+        AcquireSRWLockShared(&inherit_lock);
+        int copy = _dup(fd);
+        mode = -1;
+        if (copy >= 0) {
+            mode = _setmode(copy, O_BINARY);
+            int error = errno;
+            _close(copy);
+            errno = error;
+        }
+        ReleaseSRWLockShared(&inherit_lock);
+    }
+    if (mode == -1) return -1;
+    errno = saved;
+    return mode != O_BINARY;
+}
+
+/* _dup preserves the CRT's text, Unicode and append state. A temporary
+ * low descriptor owns a distinct handle and can be closed normally. */
+static int
+crt_dup_min(int fd, int minfd)
+{
+    int held[32], n = 0, copy;
+    do {
+        copy = _dup(fd);
+        if (copy < 0 || copy >= minfd) goto done;
+        held[n++] = copy;
+    } while (n < (int)numberof(held));
+    copy = crt_dup_min(fd, minfd);
+  done:
+    {
+        int error = errno;
+        while (n) _close(held[--n]);
+        errno = error;
+    }
+    return copy;
+}
+
+static void
+crt_copy_state(int target, const struct crt_file *source)
+{
+    struct crt_file *file = &crt_slots[target].file;
+    *file = *source;
+    file->handle = (HANDLE)_get_osfhandle(target);
+    file->wrapped = NULL;
+}
+
+static int
+crt_dup_file(int fd, int minfd, bool cloexec)
+{
+    if (minfd >= CRT_FD_LIMIT) {
+        errno = EMFILE;
+        return -1;
+    }
+    struct crt_file *file = crt_acquire(fd);
+    if (!file) return -1;
+    struct crt_file source = *file;
+    AcquireSRWLockShared(&inherit_lock);
+    int copy = crt_dup_min(fd, minfd);
+    if (copy >= CRT_FD_LIMIT) {
+        _close(copy);
+        errno = EMFILE;
+        copy = -1;
+    }
+    if (copy >= 0 && cloexec &&
+        !SetHandleInformation((HANDLE)_get_osfhandle(copy), HANDLE_FLAG_INHERIT, 0)) {
+        int error = map_errno(GetLastError());
+        _close(copy);
+        errno = error;
+        copy = -1;
+    }
+    ReleaseSRWLockShared(&inherit_lock);
+    crt_release(fd);
+    if (copy >= 0) {
+        AcquireSRWLockExclusive(&crt_slots[copy].lock);
+        crt_copy_state(copy, &source);
+        crt_release(copy);
+    }
+    return copy;
+}
+
+static int
+crt_dup2_file(int fd, int target, bool cloexec)
+{
+    if (!crt_fd_in_range(fd) || !crt_fd_in_range(target)) return -1;
+    if (fd == target) {
+        struct crt_file *file = crt_acquire(fd);
+        if (!file) return -1;
+        crt_release(fd);
+        return 0;
+    }
+    AcquireSRWLockExclusive(&crt_slots[min(fd, target)].lock);
+    AcquireSRWLockExclusive(&crt_slots[max(fd, target)].lock);
+    struct crt_file *source = crt_refresh(fd);
+    struct crt_file *old = &crt_slots[target].file;
+    bool wrapped = old->wrapped && crt_same_wrap(old, (HANDLE)_get_osfhandle(target));
+    /* Do not allow CreateProcessW to inherit an intermediate _dup2
+     * handle while it is being made close-on-exec. */
+    AcquireSRWLockExclusive(&inherit_lock);
+    int ret = source ? _dup2(fd, target) : -1;
+    if (ret == 0) {
+        crt_forget(old, !wrapped);
+        crt_copy_state(target, source);
+        if (cloexec && !SetHandleInformation(old->handle, HANDLE_FLAG_INHERIT, 0)) {
+            int error = map_errno(GetLastError());
+            _close(target);
+            crt_forget(old, false);
+            errno = error;
+            ret = -1;
+        }
+    }
+    ReleaseSRWLockExclusive(&inherit_lock);
+    crt_release(max(fd, target));
+    crt_release(min(fd, target));
+    return ret;
+}
 
 static int is_socket(SOCKET);
 static int is_console(SOCKET);
@@ -2676,73 +2951,52 @@ rb_w32_io_cancelable_p(int fd)
     return is_socket(TO_SOCKET(fd)) || !is_console(TO_SOCKET(fd));
 }
 
-/* License: Ruby's */
-static int
-rb_w32_open_osfhandle(intptr_t osfhandle, int flags)
+/* Rebind the FILE itself, not just its low-level descriptor.  The UCRT
+ * gives an unattached stream a fileno of -2, which _dup2 cannot change. */
+static void
+reopen_std_stream(FILE *stream, int index, DWORD id)
 {
-    int fh;
-    char fileflags;		/* _osfile flags */
-    HANDLE hF;
+    if (!freopen("NUL", index == 0 ? "rb" : "wt", stream))
+        rb_bug("cannot reopen standard stream %d: %s", index, strerror(errno));
 
-    /* copy relevant flags from second parameter */
-    fileflags = FDEV;
-
-    if (flags & O_APPEND)
-        fileflags |= FAPPEND;
-
-    if (flags & O_TEXT)
-        fileflags |= FTEXT;
-
-    if (flags & O_NOINHERIT)
-        fileflags |= FNOINHERIT;
-
-    /* attempt to allocate a C Runtime file handle */
-    hF = CreateFile("NUL", 0, 0, NULL, OPEN_ALWAYS, 0, NULL);
-    fh = _open_osfhandle((intptr_t)hF, 0);
-    CloseHandle(hF);
-    if (fh == -1) {
-        errno = EMFILE;		/* too many open files */
-        _doserrno = 0L;		/* not an OS error */
-    }
-    else {
-
-        rb_acrt_lowio_lock_fh(fh);
-        /* the file is open. now, set the info in _osfhnd array */
-        _set_osfhnd(fh, osfhandle);
-
-        fileflags |= FOPEN;		/* mark as open */
-
-        _set_osflags(fh, fileflags); /* set osfile entry */
-        rb_acrt_lowio_unlock_fh(fh);
-    }
-    return fh;			/* return handle */
+    /* A GUI application's CRT need not update the Win32 standard handle.
+     * Use the actual descriptor returned by freopen, even when another
+     * user of the CRT already owns the conventional descriptor number. */
+    int fd = fileno(stream);
+    intptr_t handle = fd < 0 ? -1 : _get_osfhandle(fd);
+    if (handle == -1 || handle == -2 || !SetStdHandle(id, (HANDLE)handle))
+        rb_bug("cannot set standard handle %d", index);
 }
 
 /* License: Ruby's */
 static void
 init_stdhandle(void)
 {
-    int nullfd = -1;
-    int keep = 0;
-#define open_null(fd)						\
-    (((nullfd < 0) ?						\
-      (nullfd = open("NUL", O_RDWR)) : 0),		\
-     ((nullfd == (fd)) ? (keep = 1) : dup2(nullfd, fd)),	\
-     (fd))
+    FILE *streams[] = {stdin, stdout, stderr};
+    static const DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    bool occupied[3] = {false};
 
-    if (fileno(stdin) < 0) {
-        FILE_FILENO(stdin) = open_null(0);
+    /* Repair missing streams in order so freopen can reclaim 0, 1 and 2.
+     * Never close a live descriptor on the strength of a missing FILE. */
+    for (int i = 0; i < 3; ++i) {
+        int fd = fileno(streams[i]);
+        intptr_t handle = _get_osfhandle(fd < 0 ? i : fd);
+        if (handle != -1 && handle != -2) {
+            occupied[i] = fd < 0;
+            continue;
+        }
+        /* A lowio slot with no console is still reserved.  Closing the
+         * stream with fileno -2 will not release it.  _close(i) can
+         * report EBADF for the missing handle while freeing the slot. */
+        if (fd < 0 && handle == -2) _close(i);
+        reopen_std_stream(streams[i], i, ids[i]);
     }
-    else {
-        setmode(fileno(stdin), O_BINARY);
+    /* Fill genuine holes first, so an extra stream cannot take another
+     * missing stream's number. */
+    for (int i = 0; i < 3; ++i) {
+        if (occupied[i]) reopen_std_stream(streams[i], i, ids[i]);
     }
-    if (fileno(stdout) < 0) {
-        FILE_FILENO(stdout) = open_null(1);
-    }
-    if (fileno(stderr) < 0) {
-        FILE_FILENO(stderr) = open_null(2);
-    }
-    if (nullfd >= 0 && !keep) close(nullfd);
+    rb_w32_setmode(fileno(stdin), O_BINARY);
     setvbuf(stderr, NULL, _IONBF, 0);
 
     {
@@ -2773,7 +3027,7 @@ is_socket(SOCKET sock)
 int
 rb_w32_is_socket(int fd)
 {
-    return is_socket(TO_SOCKET(fd));
+    return vfd_lookup(fd).sock != INVALID_SOCKET;
 }
 
 //
@@ -3384,10 +3638,8 @@ rb_w32_accept(int s, struct sockaddr *addr, int *addrlen)
         r = accept(TO_SOCKET(s), addr, addrlen);
         if (r != INVALID_SOCKET) {
             SetHandleInformation((HANDLE)r, HANDLE_FLAG_INHERIT, 0);
-            fd = rb_w32_open_osfhandle((intptr_t)r, O_RDWR|O_BINARY|O_NOINHERIT);
-            if (fd != -1)
-                socklist_insert(r, 0);
-            else
+            fd = vfd_open_socket(r, 0, VFD_BASE);
+            if (fd == -1)
                 closesocket(r);
         }
         else {
@@ -3456,7 +3708,7 @@ rb_w32_getpeername(int s, struct sockaddr *addr, int *addrlen)
 int WSAAPI
 rb_w32_getsockname(int fd, struct sockaddr *addr, int *addrlen)
 {
-    int sock;
+    SOCKET sock;
     int r;
     RUBY_CRITICAL {
         sock = TO_SOCKET(fd);
@@ -3506,11 +3758,38 @@ rb_w32_getsockopt(int s, int level, int optname, char *optval, int *optlen)
 
 #undef ioctlsocket
 
+/* Serialize the mode change and cache update across all duplicates. */
+static int
+socklist_nonblock(SOCKET sock, u_long *value)
+{
+    int ret = SOCKET_ERROR;
+    thread_exclusive(socklist) {
+        st_data_t data;
+        if (!socklist || !st_lookup(socklist, (st_data_t)sock, &data)) {
+            errno = EBADF;
+            continue;
+        }
+        ret = ioctlsocket(sock, FIONBIO, value);
+        if (ret == SOCKET_ERROR) {
+            errno = map_errno(WSAGetLastError());
+            continue;
+        }
+        int flags = sockdata_flags(data);
+        flags = *value ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
+        if (data & 1)
+            st_insert(socklist, (st_data_t)sock, INLINE_SOCKDATA(flags));
+        else
+            ((struct shared_sockdata *)data)->flags = flags;
+    }
+    return ret;
+}
+
 /* License: Artistic or GPL */
 int WSAAPI
 rb_w32_ioctlsocket(int s, long cmd, u_long *argp)
 {
     int r;
+    if (cmd == (long)FIONBIO) return socklist_nonblock(TO_SOCKET(s), argp);
     RUBY_CRITICAL {
         r = ioctlsocket(TO_SOCKET(s), cmd, argp);
         if (r == SOCKET_ERROR)
@@ -3972,10 +4251,8 @@ rb_w32_socket(int af, int type, int protocol)
             fd = -1;
         }
         else {
-            fd = rb_w32_open_osfhandle(s, O_RDWR|O_BINARY|O_NOINHERIT);
-            if (fd != -1)
-                socklist_insert(s, MAKE_SOCKDATA(af, 0));
-            else
+            fd = vfd_open_socket(s, MAKE_SOCKDATA(af, 0), VFD_BASE);
+            if (fd == -1)
                 closesocket(s);
         }
     }
@@ -4416,20 +4693,18 @@ socketpair(int af, int type, int protocol, int *sv)
 
     if (socketpair_internal(af, type, protocol, pair) < 0)
         return -1;
-    sv[0] = rb_w32_open_osfhandle(pair[0], O_RDWR|O_BINARY|O_NOINHERIT);
+    sv[0] = vfd_open_socket(pair[0], MAKE_SOCKDATA(af, 0), VFD_BASE);
     if (sv[0] == -1) {
         closesocket(pair[0]);
         closesocket(pair[1]);
         return -1;
     }
-    sv[1] = rb_w32_open_osfhandle(pair[1], O_RDWR|O_BINARY|O_NOINHERIT);
+    sv[1] = vfd_open_socket(pair[1], MAKE_SOCKDATA(af, 0), VFD_BASE);
     if (sv[1] == -1) {
         rb_w32_close(sv[0]);
         closesocket(pair[1]);
         return -1;
     }
-    socklist_insert(pair[0], MAKE_SOCKDATA(af, 0));
-    socklist_insert(pair[1], MAKE_SOCKDATA(af, 0));
 
     return 0;
 }
@@ -4624,69 +4899,105 @@ void setservent (int stayopen) {}
 
 int rb_w32_set_nonblock2(int fd, int nonblock);
 
-/* License: Ruby's */
-static int
-setfl(SOCKET sock, int arg)
+/* Duplicate through Winsock, including in the same process. DuplicateHandle
+ * does not establish Winsock's socket bookkeeping. */
+static SOCKET
+dup_socket(SOCKET source, bool inherit)
 {
-    int ret;
-    int af = 0;
-    int flag = 0;
-    u_long ioctlArg;
-
-    socklist_lookup(sock, &flag);
-    af = GET_FAMILY(flag);
-    flag = GET_FLAGS(flag);
-    if (arg & O_NONBLOCK) {
-        flag |= O_NONBLOCK;
-        ioctlArg = 1;
-    }
-    else {
-        flag &= ~O_NONBLOCK;
-        ioctlArg = 0;
-    }
-    RUBY_CRITICAL {
-        ret = ioctlsocket(sock, FIONBIO, &ioctlArg);
-        if (ret == 0)
-            socklist_insert(sock, MAKE_SOCKDATA(af, flag));
-        else
+    WSAPROTOCOL_INFOW info;
+    SOCKET sock = INVALID_SOCKET;
+    DWORD flags = WSA_FLAG_OVERLAPPED;
+    if (!inherit) flags |= WSA_FLAG_NO_HANDLE_INHERIT;
+    thread_exclusive(socklist) {
+        st_data_t data;
+        if (!socklist || !st_lookup(socklist, (st_data_t)source, &data)) {
+            errno = EBADF;
+            continue;
+        }
+        if (WSADuplicateSocketW(source, GetCurrentProcessId(), &info) == 0) {
+            sock = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                              &info, 0, flags);
+        }
+        if (sock == INVALID_SOCKET) {
             errno = map_errno(WSAGetLastError());
-    }
+            continue;
+        }
 
-    return ret;
+        if (data & 1) {
+            struct shared_sockdata *shared = malloc(sizeof(*shared));
+            if (!shared) {
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+                errno = ENOMEM;
+                continue;
+            }
+            shared->refs = 1;
+            shared->flags = sockdata_flags(data);
+            data = (st_data_t)shared;
+            st_insert(socklist, (st_data_t)source, data);
+        }
+        ++((struct shared_sockdata *)data)->refs;
+        st_insert(socklist, (st_data_t)sock, data);
+    }
+    return sock;
 }
 
-/* License: Ruby's */
+/* An explicit F_DUPFD needs the lowest unused fd >= minfd. Keep lower
+ * reservations alive until the CRT allocates the requested number. */
 static int
-dupfd(HANDLE hDup, int flags, int minfd)
+reserve_min_fd(int minfd)
 {
-    int save_errno;
-    int ret;
-    int fds[32];
-    int filled = 0;
-
+    int held[32], n = 0, fd;
     do {
-        ret = _open_osfhandle((intptr_t)hDup, flags | FOPEN);
-        if (ret == -1) {
-            goto close_fds_and_return;
-        }
-        if (ret >= minfd) {
-            goto close_fds_and_return;
-        }
-        fds[filled++] = ret;
-    } while (filled < (int)numberof(fds));
-
-    ret = dupfd(hDup, flags, minfd);
-
-  close_fds_and_return:
-    save_errno = errno;
-    while (filled > 0) {
-        int fd = fds[--filled];
-        _set_osfhnd(fd, (intptr_t)INVALID_HANDLE_VALUE);
-        close(fd);
+        fd = _open("NUL", _O_RDWR | _O_BINARY | _O_NOINHERIT);
+        if (fd < 0 || fd >= minfd) goto done;
+        held[n++] = fd;
+    } while (n < (int)numberof(held));
+    fd = reserve_min_fd(minfd);
+  done:
+    {
+        int error = errno;
+        while (n) _close(held[--n]);
+        errno = error;
     }
-    errno = save_errno;
+    return fd;
+}
 
-    return ret;
+static int
+dup_socket_fd(SOCKET source, int cmd, int minfd)
+{
+    SOCKET copy = dup_socket(source, cmd == F_DUPFD);
+    if (copy == INVALID_SOCKET) return -1;
+
+    /* Ruby's normal IO#dup starts at VFD_BASE. */
+    if (minfd < CRT_FD_LIMIT) {
+        int low = reserve_min_fd(minfd);
+        if (low >= 0) {
+            thread_exclusive(socklist) {
+                struct w32_fd *slot = vfd_slot(low, true);
+                if (slot) {
+                    slot->sock = copy;
+                    slot->crt = low;
+                }
+                else {
+                    _close(low);
+                    low = -1;
+                    errno = ENOMEM;
+                }
+            }
+            if (low >= 0) return low;
+            goto fail;
+        }
+        if (errno != EMFILE) goto fail;
+    }
+
+    /* dup_socket has already registered the shared state. */
+    int fd = vfd_attach_socket(copy, NULL, minfd);
+    if (fd >= 0) return fd;
+  fail:
+    socklist_delete(&copy, NULL);
+    closesocket(copy);
+    return -1;
 }
 
 /* License: Ruby's */
@@ -4705,31 +5016,19 @@ fcntl(int fd, int cmd, ...)
         return rb_w32_set_nonblock2(fd, arg);
       }
       case F_DUPFD: case F_DUPFD_CLOEXEC: {
-        int ret;
-        HANDLE hDup;
-        flag = _osfile(fd);
-        if (!(DuplicateHandle(GetCurrentProcess(), (HANDLE)_get_osfhandle(fd),
-                              GetCurrentProcess(), &hDup, 0L,
-                              cmd == F_DUPFD && !(flag & FNOINHERIT),
-                              DUPLICATE_SAME_ACCESS))) {
-            errno = map_errno(GetLastError());
-            return -1;
-        }
-
         va_start(va, cmd);
         arg = va_arg(va, int);
         va_end(va);
-
-        if (cmd != F_DUPFD)
-            flag |= FNOINHERIT;
-        else
-            flag &= ~FNOINHERIT;
-        if ((ret = dupfd(hDup, flag, arg)) == -1)
-            CloseHandle(hDup);
-        return ret;
+        if (arg < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        struct w32_fd entry = vfd_lookup(fd);
+        if (entry.sock != INVALID_SOCKET) return dup_socket_fd(entry.sock, cmd, arg);
+        return crt_dup_file(entry.crt, arg, cmd != F_DUPFD);
       }
       case F_GETFD: {
-        SIGNED_VALUE h = _get_osfhandle(fd);
+        SIGNED_VALUE h = (SIGNED_VALUE)rb_w32_get_osfhandle(fd);
         if (h == -1) return -1;
         if (!GetHandleInformation((HANDLE)h, &flag)) {
             errno = map_errno(GetLastError());
@@ -4738,7 +5037,7 @@ fcntl(int fd, int cmd, ...)
         return (flag & HANDLE_FLAG_INHERIT) ? 0 : FD_CLOEXEC;
       }
       case F_SETFD: {
-        SIGNED_VALUE h = _get_osfhandle(fd);
+        SIGNED_VALUE h = (SIGNED_VALUE)rb_w32_get_osfhandle(fd);
         if (h == -1) return -1;
         va_start(va, cmd);
         arg = va_arg(va, int);
@@ -4748,10 +5047,6 @@ fcntl(int fd, int cmd, ...)
             errno = map_errno(GetLastError());
             return -1;
         }
-        if (arg & FD_CLOEXEC)
-            _osfile(fd) |= FNOINHERIT;
-        else
-            _osfile(fd) &= ~FNOINHERIT;
         return 0;
       }
       default:
@@ -4766,7 +5061,8 @@ rb_w32_set_nonblock2(int fd, int nonblock)
 {
     SOCKET sock = TO_SOCKET(fd);
     if (is_socket(sock)) {
-        return setfl(sock, nonblock ? O_NONBLOCK : 0);
+        u_long value = nonblock != 0;
+        return socklist_nonblock(sock, &value);
     }
     else if (is_pipe(sock)) {
         DWORD state, mode;
@@ -5886,6 +6182,17 @@ int
 rb_w32_fstat(int fd, struct stat *st)
 {
     BY_HANDLE_FILE_INFORMATION info;
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) {
+        /* Match _fstat64 for an IFS socket (FILE_TYPE_PIPE). */
+        memset(st, 0, sizeof(*st));
+        st->st_mode = _S_IFIFO;
+        st->st_dev = st->st_rdev = fd;
+        st->st_nlink = 1;
+        return 0;
+    }
+    fd = entry.crt;
+    if (fd < 0) return -1;
     int ret = fstat(fd, st);
 
     if (ret) return ret;
@@ -5903,6 +6210,17 @@ int
 rb_w32_fstati128(int fd, struct stati128 *st)
 {
     struct _stat64 tmp;
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) {
+        /* Match _fstat64 for an IFS socket (FILE_TYPE_PIPE). */
+        memset(st, 0, sizeof(*st));
+        st->st_mode = _S_IFIFO;
+        st->st_dev = st->st_rdev = fd;
+        st->st_nlink = 1;
+        return 0;
+    }
+    fd = entry.crt;
+    if (fd < 0) return -1;
     int ret = _fstat64(fd, &tmp);
 
     if (ret) return ret;
@@ -6403,7 +6721,14 @@ rb_w32_lseek(int fd, rb_off_t ofs, int whence)
         errno = ESPIPE;
         return -1;
     }
-    return _lseeki64(fd, ofs, whence);
+    fd = vfd_file(fd);
+    struct crt_file *file = crt_acquire(fd);
+    if (!file) return -1;
+    if (file->position) AcquireSRWLockExclusive(file->position);
+    rb_off_t pos = _lseeki64(fd, ofs, whence);
+    if (file->position) ReleaseSRWLockExclusive(file->position);
+    crt_release(fd);
+    return pos;
 }
 
 /* License: Ruby's */
@@ -6506,7 +6831,7 @@ rb_w32_ftruncate(int fd, rb_off_t length)
 {
     HANDLE h;
 
-    h = (HANDLE)_get_osfhandle(fd);
+    h = (HANDLE)rb_w32_get_osfhandle(fd);
     if (h == (HANDLE)-1) return -1;
     return rb_chsize(h, length);
 }
@@ -6730,17 +7055,171 @@ STATIC_ASSERT(std_handle, (STD_OUTPUT_HANDLE-STD_INPUT_HANDLE)==(STD_ERROR_HANDL
     } while (0)
 #define set_new_std_fd(newfd) set_new_std_handle(newfd, (HANDLE)rb_w32_get_osfhandle(newfd))
 
-/* License: Ruby's */
+static int
+close_backing_fd(int crt)
+{
+    int ret = -1;
+    thread_exclusive(socklist) {
+        ret = crt_close_fd(crt, false);
+        vfd_hidden[crt] = false;
+    }
+    return ret;
+}
+
+/* A low target must stay occupied in the CRT even if its new value is
+ * a socket. This is the exceptional case, not the socket creation path. */
+static int
+reserve_socket_fd_locked(int target)
+{
+    int tmp = _open("NUL", _O_RDWR | _O_BINARY | _O_NOINHERIT);
+    if (tmp < 0) return -1;
+    if (tmp == target) return 0;
+    int backup = -1, result = -1;
+    DWORD flags = 0;
+    HANDLE old = (HANDLE)_get_osfhandle(target);
+    if (old != INVALID_HANDLE_VALUE && old != (HANDLE)(intptr_t)-2) {
+        if (!GetHandleInformation(old, &flags)) {
+            errno = map_errno(GetLastError());
+            goto done;
+        }
+        backup = _dup(target);
+        if (backup < 0) goto done;
+        if (!SetHandleInformation((HANDLE)_get_osfhandle(backup), HANDLE_FLAG_INHERIT, 0)) {
+            errno = map_errno(GetLastError());
+            goto done;
+        }
+    }
+    result = _dup2(tmp, target);
+    /* _dup2 makes the target inheritable. Only the SOCKET should be
+     * inherited. Restore the previous file if clearing the bit fails. */
+    if (result == 0 &&
+        !SetHandleInformation((HANDLE)_get_osfhandle(target), HANDLE_FLAG_INHERIT, 0)) {
+        int error = map_errno(GetLastError());
+        if (backup < 0) {
+            _close(target);
+        }
+        else if (_dup2(backup, target) == 0) {
+            /* The restored CRT descriptor has a new handle value. */
+            crt_slots[target].file.handle = (HANDLE)_get_osfhandle(target);
+            SetHandleInformation((HANDLE)_get_osfhandle(target), HANDLE_FLAG_INHERIT,
+                                 flags & HANDLE_FLAG_INHERIT);
+        }
+        errno = error;
+        result = -1;
+    }
+  done:
+    {
+        int error = errno;
+        if (backup >= 0) _close(backup);
+        _close(tmp);
+        errno = error;
+    }
+    return result;
+}
+
+static int
+reserve_socket_fd(int target)
+{
+    if (!crt_fd_in_range(target)) return -1;
+    AcquireSRWLockExclusive(&crt_slots[target].lock);
+    AcquireSRWLockExclusive(&inherit_lock);
+    struct crt_file *old = &crt_slots[target].file;
+    bool wrapped = old->wrapped && crt_same_wrap(old, (HANDLE)_get_osfhandle(target));
+    int result = reserve_socket_fd_locked(target);
+    ReleaseSRWLockExclusive(&inherit_lock);
+    if (result == 0) crt_forget(old, !wrapped);
+    crt_release(target);
+    return result;
+}
+
+static int
+w32_dup2(int oldfd, int newfd, bool cloexec)
+{
+    if (newfd < 0 || newfd >= VFD_LIMIT) {
+        errno = EBADF;
+        return -1;
+    }
+    struct w32_fd source = vfd_lookup(oldfd);
+    if (!vfd_used(&source)) return -1;
+    if (oldfd == newfd) {
+        if (source.sock == INVALID_SOCKET && crt_dup2_file(source.crt, source.crt, false) < 0)
+            return -1;
+        return newfd;
+    }
+    if (source.sock == INVALID_SOCKET && newfd < VFD_BASE) {
+        struct w32_fd target = vfd_lookup(newfd);
+        if (target.crt < 0) return -1;
+        if (target.sock == INVALID_SOCKET) {
+            /* Do not serialize ordinary CRT I/O under the socket lock. */
+            if (crt_dup2_file(source.crt, newfd, cloexec) < 0) return -1;
+            set_new_std_fd(newfd);
+            return newfd;
+        }
+    }
+
+    int ret = -1;
+    struct w32_fd old = empty_fd;
+    thread_exclusive(socklist) {
+        struct w32_fd *slot = vfd_slot(newfd, false);
+        if ((newfd >= VFD_BASE && !vfd_used(slot)) ||
+            (newfd < VFD_BASE && vfd_hidden[newfd])) {
+            errno = EBADF;
+            continue;
+        }
+        if (source.sock != INVALID_SOCKET) {
+            slot = vfd_slot(newfd, true);
+            if (!slot) {
+                errno = ENOMEM;
+                continue;
+            }
+            SOCKET copy = dup_socket(source.sock, !cloexec);
+            if (copy == INVALID_SOCKET) continue;
+            if (newfd < VFD_BASE && slot->sock == INVALID_SOCKET &&
+                reserve_socket_fd(newfd) < 0) {
+                socklist_delete(&copy, NULL);
+                closesocket(copy);
+                continue;
+            }
+            old = *slot;
+            slot->sock = copy;
+            slot->crt = newfd < VFD_BASE ? newfd : -1;
+        }
+        else if (newfd >= VFD_BASE) {
+            /* A file reopened over a socket keeps the Ruby descriptor.
+             * Only the table owns the new backing CRT descriptor. */
+            int copy = crt_dup_file(source.crt, 3, cloexec);
+            if (copy < 0) continue;
+            old = *slot;
+            slot->sock = INVALID_SOCKET;
+            slot->crt = copy;
+            vfd_hidden[copy] = true;
+        }
+        else {
+            if (crt_dup2_file(source.crt, newfd, cloexec) < 0) continue;
+            if (slot) {
+                old = *slot;
+                *slot = empty_fd;
+            }
+        }
+        if (old.sock != INVALID_SOCKET) socklist_delete(&old.sock, NULL);
+        set_new_std_fd(newfd);
+        ret = newfd;
+    }
+    if (old.sock != INVALID_SOCKET) closesocket(old.sock);
+    if (old.crt >= 0 && newfd >= VFD_BASE) close_backing_fd(old.crt);
+    return ret;
+}
+
 int
 rb_w32_dup2(int oldfd, int newfd)
 {
-    int ret;
+    return w32_dup2(oldfd, newfd, false);
+}
 
-    if (oldfd == newfd) return newfd;
-    ret = dup2(oldfd, newfd);
-    if (ret < 0) return ret;
-    set_new_std_fd(newfd);
-    return newfd;
+int
+rb_w32_cloexec_dup2(int oldfd, int newfd)
+{
+    return w32_dup2(oldfd, newfd, newfd > 2);
 }
 
 /* License: Ruby's */
@@ -6816,7 +7295,7 @@ rb_w32_wopen(const WCHAR *file, int oflag, ...)
 static int
 w32_wopen(const WCHAR *file, int oflag, int pmode)
 {
-    char flags = 0;
+    int flags = O_BINARY | (oflag & O_NOINHERIT);
     int fd;
     DWORD access;
     DWORD create;
@@ -6827,8 +7306,12 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
 
     share_delete = oflag & O_SHARE_DELETE ? FILE_SHARE_DELETE : 0;
     oflag &= ~O_SHARE_DELETE;
-    if ((oflag & O_TEXT) || !(oflag & O_BINARY)) {
+    /* _wopen reserves its CRT descriptor before creating/truncating a
+     * file. Keep CreateFileW for FILE_SHARE_DELETE and binary opens. */
+    if ((oflag & O_TEXT) || !(oflag & O_BINARY) ||
+        (!share_delete && (oflag & (O_CREAT | O_TRUNC | O_TEMPORARY)))) {
         fd = _wopen(file, oflag, pmode);
+        if (fd >= 0) crt_register(fd, false, NULL);
         if (fd == -1) {
             switch (errno) {
               case EACCES:
@@ -6846,7 +7329,6 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
     sec.lpSecurityDescriptor = NULL;
     if (oflag & O_NOINHERIT) {
         sec.bInheritHandle = FALSE;
-        flags |= FNOINHERIT;
     }
     else {
         sec.bInheritHandle = TRUE;
@@ -6932,57 +7414,38 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
         return -1;
     }
 
-    /* allocate a C Runtime file handle */
-    RUBY_CRITICAL {
-        h = CreateFile("NUL", 0, 0, NULL, OPEN_ALWAYS, 0, NULL);
-        fd = _open_osfhandle((intptr_t)h, 0);
-        CloseHandle(h);
-    }
-    if (fd == -1) {
-        errno = EMFILE;
+    /* Defer truncation until we have a CRT slot. An EMFILE failure
+     * after CREATE_ALWAYS would otherwise destroy an existing file. */
+    bool truncate = create == CREATE_ALWAYS || create == TRUNCATE_EXISTING;
+    if (truncate) create = create == CREATE_ALWAYS ? OPEN_ALWAYS : OPEN_EXISTING;
+    h = CreateFileW(file, access, FILE_SHARE_READ | FILE_SHARE_WRITE | share_delete,
+                    &sec, create, attr, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED || !check_if_wdir(file)) errno = map_errno(e);
         return -1;
     }
-    RUBY_CRITICAL {
-        rb_acrt_lowio_lock_fh(fd);
-        _set_osfhnd(fd, (intptr_t)INVALID_HANDLE_VALUE);
-        _set_osflags(fd, 0);
-
-        h = CreateFileW(file, access, FILE_SHARE_READ | FILE_SHARE_WRITE | share_delete, &sec, create, attr, NULL);
-        if (h == INVALID_HANDLE_VALUE) {
-            DWORD e = GetLastError();
-            if (e != ERROR_ACCESS_DENIED || !check_if_wdir(file))
-                errno = map_errno(e);
-            rb_acrt_lowio_unlock_fh(fd);
-            fd = -1;
-            goto quit;
-        }
-
-        switch (GetFileType(h)) {
-          case FILE_TYPE_CHAR:
-            flags |= FDEV;
-            break;
-          case FILE_TYPE_PIPE:
-            flags |= FPIPE;
-            break;
-          case FILE_TYPE_UNKNOWN:
-            errno = map_errno(GetLastError());
-            CloseHandle(h);
-            rb_acrt_lowio_unlock_fh(fd);
-            fd = -1;
-            goto quit;
-        }
-        if (!(flags & (FDEV | FPIPE)) && (oflag & O_APPEND))
-            flags |= FAPPEND;
-
-        _set_osfhnd(fd, (intptr_t)h);
-        _set_osflags(fd, flags | FOPEN);
-
-        rb_acrt_lowio_unlock_fh(fd);
-      quit:
-        ;
+    bool disk = GetFileType(h) == FILE_TYPE_DISK;
+    if (disk) flags |= oflag & O_APPEND;
+    fd = crt_adopt(h, flags, false, NULL);
+    if (fd >= 0 && disk && truncate && !SetEndOfFile(h)) {
+        int error = map_errno(GetLastError());
+        crt_close_fd(fd, false);
+        errno = error;
+        return -1;
     }
-
     return fd;
+}
+
+/* A stdio stream can only cover a low descriptor. When it is redirected
+ * to a socket the CRT owns the reservation, not the socket. */
+void
+rb_w32_release_stdio_socket(int fd)
+{
+    if (fd < 0 || fd >= VFD_BASE) return;
+    struct w32_fd entry = vfd_take(fd);
+    if (entry.sock != INVALID_SOCKET) closesocket(entry.sock);
+    else if (entry.crt >= 0) crt_forget_stream(entry.crt);
 }
 
 /* License: Ruby's */
@@ -6990,22 +7453,21 @@ int
 rb_w32_fclose(FILE *fp)
 {
     int fd = fileno(fp);
-    SOCKET sock = TO_SOCKET(fd);
-    int save_errno = errno;
-
     if (fflush(fp)) return -1;
-    if (!is_socket(sock)) {
-        UnlockFile((HANDLE)sock, 0, 0, LK_LEN, LK_LEN);
-        return fclose(fp);
+    struct w32_fd entry = vfd_take(fd);
+    if (entry.sock == INVALID_SOCKET) {
+        HANDLE h = (HANDLE)crt_public_handle(fd);
+        UnlockFile(h, 0, 0, LK_LEN, LK_LEN);
+        constat_delete(h);
+        crt_forget_stream(fd);
     }
-    _set_osfhnd(fd, (SOCKET)INVALID_HANDLE_VALUE);
-    fclose(fp);
-    errno = save_errno;
-    if (closesocket(sock) == SOCKET_ERROR) {
-        errno = map_errno(WSAGetLastError());
+    else if (closesocket(entry.sock) == SOCKET_ERROR) {
+        int error = map_errno(WSAGetLastError());
+        fclose(fp);
+        errno = error;
         return -1;
     }
-    return 0;
+    return fclose(fp);
 }
 
 /* License: Ruby's */
@@ -7027,9 +7489,8 @@ rb_w32_pipe(int fds[2])
     };
     char name[sizeof(prefix) + width_of_ids];
     SECURITY_ATTRIBUTES sec;
-    HANDLE hRead, hWrite, h;
+    HANDLE hRead, hWrite;
     int fdRead, fdWrite;
-    int ret;
 
     /* Debug code for manual testing */
     const char *const pipe_name = name + rb_strlen_lit("//./pipe/");
@@ -7088,45 +7549,19 @@ rb_w32_pipe(int fds[2])
         break;
     }
 
-    RUBY_CRITICAL do {
-        ret = 0;
-        h = CreateFile("NUL", 0, 0, NULL, OPEN_ALWAYS, 0, NULL);
-        fdRead = _open_osfhandle((intptr_t)h, 0);
-        CloseHandle(h);
-        if (fdRead == -1) {
-            errno = EMFILE;
-            CloseHandle(hWrite);
-            CloseHandle(hRead);
-            ret = -1;
-            break;
-        }
-
-        rb_acrt_lowio_lock_fh(fdRead);
-        _set_osfhnd(fdRead, (intptr_t)hRead);
-        _set_osflags(fdRead, FOPEN | FPIPE | FNOINHERIT);
-        rb_acrt_lowio_unlock_fh(fdRead);
-    } while (0);
-    if (ret)
-        return ret;
-
-    RUBY_CRITICAL do {
-        h = CreateFile("NUL", 0, 0, NULL, OPEN_ALWAYS, 0, NULL);
-        fdWrite = _open_osfhandle((intptr_t)h, 0);
-        CloseHandle(h);
-        if (fdWrite == -1) {
-            errno = EMFILE;
-            CloseHandle(hWrite);
-            ret = -1;
-            break;
-        }
-        rb_acrt_lowio_lock_fh(fdWrite);
-        _set_osfhnd(fdWrite, (intptr_t)hWrite);
-        _set_osflags(fdWrite, FOPEN | FPIPE | FNOINHERIT);
-        rb_acrt_lowio_unlock_fh(fdWrite);
-    } while (0);
-    if (ret) {
-        rb_w32_close(fdRead);
-        return ret;
+    fdRead = crt_adopt(hRead, O_BINARY | O_NOINHERIT | O_RDONLY, true, NULL);
+    if (fdRead < 0) {
+        int error = errno;
+        CloseHandle(hWrite);
+        errno = error;
+        return -1;
+    }
+    fdWrite = crt_adopt(hWrite, O_BINARY | O_NOINHERIT | O_WRONLY, true, NULL);
+    if (fdWrite < 0) {
+        int error = errno;
+        crt_close_fd(fdRead, false);
+        errno = error;
+        return -1;
     }
 
     fds[0] = fdRead;
@@ -7535,368 +7970,250 @@ constat_parse(HANDLE h, struct constat *s, const WCHAR **ptrp, long *lenp)
 int
 rb_w32_close(int fd)
 {
-    SOCKET sock = TO_SOCKET(fd);
     int save_errno = errno;
-
-    if (!is_socket(sock)) {
-        UnlockFile((HANDLE)sock, 0, 0, LK_LEN, LK_LEN);
-        constat_delete((HANDLE)sock);
-        return _close(fd);
+    struct w32_fd entry = vfd_take(fd);
+    if (entry.sock == INVALID_SOCKET) {
+        if (entry.crt < 0) return -1;
+        if (fd >= VFD_BASE) return close_backing_fd(entry.crt);
+        return crt_close_fd(entry.crt, false);
     }
-    _set_osfhnd(fd, (SOCKET)INVALID_HANDLE_VALUE);
-    socklist_delete(&sock, NULL);
-    _close(fd);
+    if (entry.crt >= 0) _close(entry.crt);
     errno = save_errno;
-    if (closesocket(sock) == SOCKET_ERROR) {
+    if (closesocket(entry.sock) == SOCKET_ERROR) {
         errno = map_errno(WSAGetLastError());
         return -1;
     }
     return 0;
 }
 
-#ifndef INVALID_SET_FILE_POINTER
-#define INVALID_SET_FILE_POINTER ((DWORD)-1)
-#endif
-
-static int
-setup_overlapped(OVERLAPPED *ol, int fd, int iswrite, rb_off_t *_offset)
+/* Native I/O for overlapped pipes, binary devices and positional
+ * operations. A cancelled operation still owns the buffer until it has
+ * completed. Never wait with a table or process-wide lock held. */
+static ssize_t
+native_transfer(HANDLE h, DWORD type, bool writing, void *buf, DWORD size,
+                const rb_off_t *offset)
 {
-    memset(ol, 0, sizeof(*ol));
-
-    // On mode:a, it can write only FILE_END.
-    // On mode:a+, though it can write only FILE_END,
-    // it can read from everywhere.
-    DWORD seek_method = ((_osfile(fd) & FAPPEND) && iswrite) ? FILE_END : FILE_CURRENT;
-
-    if (_offset) {
-        // Explicit offset was provided (pread/pwrite) - use it:
-        uint64_t offset = *_offset;
-        ol->Offset = (uint32_t)(offset & 0xFFFFFFFFLL);
-        ol->OffsetHigh = (uint32_t)((offset & 0xFFFFFFFF00000000LL) >> 32);
-
-        // Update _offset with the current offset:
-        LARGE_INTEGER seek_offset = {0}, current_offset = {0};
-        if (!SetFilePointerEx((HANDLE)_osfhnd(fd), seek_offset, &current_offset, seek_method)) {
-            DWORD last_error = GetLastError();
-            if (last_error != NO_ERROR) {
-                errno = map_errno(last_error);
-                return -1;
-            }
-        }
-
-        // As we need to restore the current offset later, we save it here:
-        *_offset = current_offset.QuadPart;
+    OVERLAPPED ol = {0};
+    DWORD count = 0;
+    DWORD error = ERROR_SUCCESS;
+    if (offset) {
+        ol.Offset = (DWORD)*offset;
+        ol.OffsetHigh = (DWORD)((uint64_t)*offset >> 32);
     }
-    else if (!(_osfile(fd) & (FDEV | FPIPE))) {
-        LONG high = 0;
-        DWORD low = SetFilePointer((HANDLE)_osfhnd(fd), 0, &high, seek_method);
-
-        if (low == INVALID_SET_FILE_POINTER) {
-            DWORD err = GetLastError();
-            if (err != NO_ERROR) {
-                errno = map_errno(err);
-                return -1;
-            }
-        }
-
-        ol->Offset = low;
-        ol->OffsetHigh = high;
-    }
-
-    ol->hEvent = CreateEvent(NULL, TRUE, TRUE, NULL);
-    if (!ol->hEvent) {
+    ol.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!ol.hEvent) {
         errno = map_errno(GetLastError());
         return -1;
     }
-    return 0;
+
+    BOOL ok = writing ? WriteFile(h, buf, size, &count, &ol) :
+                        ReadFile(h, buf, size, &count, &ol);
+    if (!ok) error = GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        DWORD wait = rb_w32_wait_events_blocking(&ol.hEvent, 1, INFINITE);
+        if (wait != WAIT_OBJECT_0) {
+            int saved = wait == WAIT_OBJECT_0 + 1 ? EINTR : map_errno(GetLastError());
+            CancelIoEx(h, &ol);
+            GetOverlappedResult(h, &ol, &count, TRUE);
+            CloseHandle(ol.hEvent);
+            if (count) return count;
+            errno = saved;
+            return -1;
+        }
+        error = GetOverlappedResult(h, &ol, &count, TRUE) ? ERROR_SUCCESS : GetLastError();
+    }
+    CloseHandle(ol.hEvent);
+    if (error == ERROR_SUCCESS) return count;
+    if (!writing && (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF))
+        return 0;
+    if (!writing && type == FILE_TYPE_PIPE && error == ERROR_NO_DATA) {
+        DWORD state;
+        if (GetNamedPipeHandleState(h, &state, NULL, NULL, NULL, NULL, 0) &&
+            (state & PIPE_NOWAIT)) {
+            errno = EWOULDBLOCK;
+            return -1;
+        }
+    }
+    errno = error == ERROR_ACCESS_DENIED ? EBADF : map_errno(error);
+    return -1;
 }
 
-static void
-finish_overlapped(OVERLAPPED *ol, int fd, DWORD size, rb_off_t *_offset)
+/* ReadFile/WriteFile with an explicit offset on a synchronous handle
+ * still advances the file pointer. Restore it even on EOF or error. */
+static ssize_t
+disk_transfer(int fd, struct crt_file *file, bool writing, void *buf,
+              DWORD size, const rb_off_t *offset)
 {
-    CloseHandle(ol->hEvent);
-
-    if (_offset) {
-        // If we were doing a `pread`/`pwrite`, we need to restore the current that was saved in setup_overlapped:
-        DWORD seek_method = (_osfile(fd) & FAPPEND) ? FILE_END : FILE_BEGIN;
-
-        LARGE_INTEGER seek_offset = {0};
-        if (seek_method == FILE_BEGIN) {
-            seek_offset.QuadPart = *_offset;
+    /* An all-ones offset has special append semantics in WriteFile. */
+    if (offset && *offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    ssize_t result;
+    AcquireSRWLockExclusive(file->position);
+    if (!offset) {
+        /* Let the CRT handle translation, Ctrl-Z, append and EOF. */
+        result = writing ? _write(fd, buf, size) : _read(fd, buf, size);
+    }
+    else {
+        LARGE_INTEGER zero = {0}, saved;
+        if (!SetFilePointerEx(file->handle, zero, &saved, FILE_CURRENT)) {
+            errno = map_errno(GetLastError());
+            result = -1;
         }
+        else {
+            result = native_transfer(file->handle, file->type, writing, buf, size, offset);
+            if (!SetFilePointerEx(file->handle, saved, NULL, FILE_BEGIN) && result >= 0) {
+                errno = map_errno(GetLastError());
+                result = -1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(file->position);
+    return result;
+}
 
-        SetFilePointerEx((HANDLE)_osfhnd(fd), seek_offset, NULL, seek_method);
+/* Both the CRT fd and the HANDLE can be reused by an external _dup2.
+ * Only text pipes care about the difference: CRT _read/_write cannot
+ * supply the OVERLAPPED required by asynchronous pipes. Some SDKs omit
+ * FileModeInformation and the FILE_SYNCHRONOUS_IO_* flags. */
+static bool
+pipe_is_overlapped(HANDLE h, bool fallback)
+{
+    IO_STATUS_BLOCK iosb = {0};
+    ULONG mode;
+    enum { mode_info = 16, sync_alert = 0x10, sync_nonalert = 0x20 };
+    if (query_file && query_file(h, &iosb, &mode, sizeof(mode), mode_info) == 0 &&
+        iosb.Information == sizeof(mode)) {
+        return !(mode & (sync_alert | sync_nonalert));
     }
-    else if (!(_osfile(fd) & (FDEV | FPIPE))) {
-        LONG high = ol->OffsetHigh;
-        DWORD low = ol->Offset + size;
-        if (low < ol->Offset)
-            ++high;
-        SetFilePointer((HANDLE)_osfhnd(fd), low, &high, FILE_BEGIN);
-    }
+    return fallback;
 }
 
 #undef read
-/* License: Ruby's */
+#undef write
 static ssize_t
-rb_w32_read_internal(int fd, void *buf, size_t size, rb_off_t *offset)
+w32_transfer(int descriptor, bool writing, void *buf, size_t size,
+             const rb_off_t *offset)
 {
-    SOCKET sock = TO_SOCKET(fd);
-    DWORD read;
-    DWORD wait;
-    DWORD err;
-    size_t len;
-    size_t ret;
-    OVERLAPPED ol;
-
-    /* recv, _read and ReadFile take 32-bit lengths; a short read is fine */
+    struct w32_fd entry = vfd_lookup(descriptor);
     if (size > INT_MAX) size = INT_MAX;
-
-    if (is_socket(sock))
-        return rb_w32_recv(fd, buf, size, 0);
-
-    // validate fd by using _get_osfhandle() because we cannot access _nhandle
-    if (_get_osfhandle(fd) == -1) {
-        return -1;
-    }
-
-    if (!offset && _osfile(fd) & FTEXT) {
-        return _read(fd, buf, size);
-    }
-
-    rb_acrt_lowio_lock_fh(fd);
-
-    if (!size || _osfile(fd) & FEOFLAG) {
-        _set_osflags(fd, _osfile(fd) & ~FEOFLAG);
-        rb_acrt_lowio_unlock_fh(fd);
-        return 0;
-    }
-
-    ret = 0;
-  retry:
-    len = size;
-    size -= len;
-
-    if (setup_overlapped(&ol, fd, FALSE, offset)) {
-        rb_acrt_lowio_unlock_fh(fd);
-        return -1;
-    }
-
-    if (!ReadFile((HANDLE)_osfhnd(fd), buf, len, &read, &ol)) {
-        err = GetLastError();
-        if (err == ERROR_NO_DATA && (_osfile(fd) & FPIPE)) {
-            DWORD state;
-            CloseHandle(ol.hEvent);
-            if (GetNamedPipeHandleState((HANDLE)_osfhnd(fd), &state, NULL, NULL, NULL, NULL, 0) && (state & PIPE_NOWAIT)) {
-                errno = EWOULDBLOCK;
-            }
-            else {
-                errno = map_errno(err);
-            }
-            rb_acrt_lowio_unlock_fh(fd);
+    if (entry.sock != INVALID_SOCKET) {
+        if (offset) {
+            errno = ESPIPE;
             return -1;
         }
-        else if (err != ERROR_IO_PENDING) {
-            CloseHandle(ol.hEvent);
-            if (err == ERROR_ACCESS_DENIED)
-                errno = EBADF;
-            else if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) {
-                rb_acrt_lowio_unlock_fh(fd);
-                return 0;
-            }
-            else
-                errno = map_errno(err);
+        if (writing) return rb_w32_send(descriptor, buf, (int)size, 0);
+        return rb_w32_recv(descriptor, buf, (int)size, 0);
+    }
 
-            rb_acrt_lowio_unlock_fh(fd);
-            return -1;
-        }
-
-        wait = rb_w32_wait_events_blocking(&ol.hEvent, 1, INFINITE);
-        if (wait != WAIT_OBJECT_0) {
-            if (wait == WAIT_OBJECT_0 + 1)
-                errno = EINTR;
-            else
-                errno = map_errno(GetLastError());
-            CancelIo((HANDLE)_osfhnd(fd));
-            /* the read may have completed before the cancel, and the kernel
-             * writes ol and buf until it ends either way */
-            GetOverlappedResult((HANDLE)_osfhnd(fd), &ol, &read, TRUE);
-            if (!read) {
-                CloseHandle(ol.hEvent);
-                rb_acrt_lowio_unlock_fh(fd);
-                return -1;
-            }
-        }
-        else if (!GetOverlappedResult((HANDLE)_osfhnd(fd), &ol, &read, TRUE) &&
-            (err = GetLastError()) != ERROR_HANDLE_EOF) {
-            int ret = 0;
-            if (err != ERROR_BROKEN_PIPE) {
-                errno = map_errno(err);
-                ret = -1;
-            }
-            CloseHandle(ol.hEvent);
-            CancelIo((HANDLE)_osfhnd(fd));
-            rb_acrt_lowio_unlock_fh(fd);
-            return ret;
-        }
+    int fd = entry.crt;
+    struct crt_file *file = crt_acquire(fd);
+    if (!file) return -1;
+    ssize_t result;
+    if (!size) {
+        result = 0;
+    }
+    else if (file->type == FILE_TYPE_DISK) {
+        result = disk_transfer(fd, file, writing, buf, (DWORD)size, offset);
+    }
+    else if (offset) {
+        errno = ESPIPE;
+        result = -1;
     }
     else {
-        err = GetLastError();
-        errno = map_errno(err);
-    }
-
-    finish_overlapped(&ol, fd, read, offset);
-
-    ret += read;
-    if (read >= len) {
-        buf = (char *)buf + read;
-        if (err != ERROR_OPERATION_ABORTED && size > 0)
-            goto retry;
-    }
-    if (read == 0)
-        _set_osflags(fd, _osfile(fd) | FEOFLAG);
-
-
-    rb_acrt_lowio_unlock_fh(fd);
-
-    return ret;
-}
-
-#undef write
-/* License: Ruby's */
-static ssize_t
-rb_w32_write_internal(int fd, const void *buf, size_t size, rb_off_t *offset)
-{
-    SOCKET sock = TO_SOCKET(fd);
-    DWORD written;
-    DWORD wait;
-    DWORD err;
-    size_t len;
-    size_t ret;
-    OVERLAPPED ol;
-
-    /* send, _write and WriteFile take 32-bit lengths, and a short write is fine */
-    if (size > INT_MAX) size = INT_MAX;
-
-    if (is_socket(sock))
-        return rb_w32_send(fd, buf, size, 0);
-
-    // validate fd by using _get_osfhandle() because we cannot access _nhandle
-    if (_get_osfhandle(fd) == -1) {
-        return -1;
-    }
-
-    // If an offset is given, we can't use `_write`.
-    if (!offset && (_osfile(fd) & FTEXT) &&
-        (!(_osfile(fd) & FPIPE) || fd == fileno(stdout) || fd == fileno(stderr))) {
-        ssize_t w = _write(fd, buf, size);
-        if (w == (ssize_t)-1 && errno == EINVAL) {
-            errno = map_errno(GetLastError());
-        }
-        return w;
-    }
-
-    rb_acrt_lowio_lock_fh(fd);
-
-    if (!size || _osfile(fd) & FEOFLAG) {
-        rb_acrt_lowio_unlock_fh(fd);
-        return 0;
-    }
-
-    ret = 0;
-  retry:
-    len = size;
-    size -= len;
-  retry2:
-
-    // Provide the requested offset.
-    if (setup_overlapped(&ol, fd, TRUE, offset)) {
-        rb_acrt_lowio_unlock_fh(fd);
-        return -1;
-    }
-
-    if (!WriteFile((HANDLE)_osfhnd(fd), buf, len, &written, &ol)) {
-        err = GetLastError();
-        if (err != ERROR_IO_PENDING) {
-            CloseHandle(ol.hEvent);
-            if (err == ERROR_ACCESS_DENIED)
-                errno = EBADF;
-            else
-                errno = map_errno(err);
-
-            rb_acrt_lowio_unlock_fh(fd);
+        DWORD type = file->type;
+        bool translate = !writing || type != FILE_TYPE_PIPE ||
+                         fd == fileno(stdout) || fd == fileno(stderr);
+        /* On a CRT with lossy mode reporting, avoid _dup on each read
+         * from a Ruby pipe. A synchronous replacement can use the CRT
+         * directly, which also honors its current translation mode. */
+        bool check_pipe = translate && file->overlapped_pipe && !crt_mode_roundtrips;
+        int text = translate && !check_pipe ? crt_text_mode(fd) : 0;
+        if (text < 0 && type != FILE_TYPE_PIPE) {
+            crt_release(fd);
             return -1;
         }
-
-        wait = rb_w32_wait_events_blocking(&ol.hEvent, 1, INFINITE);
-        if (wait != WAIT_OBJECT_0) {
-            if (wait == WAIT_OBJECT_0 + 1)
-                errno = EINTR;
-            else
-                errno = map_errno(GetLastError());
-            CancelIo((HANDLE)_osfhnd(fd));
-            GetOverlappedResult((HANDLE)_osfhnd(fd), &ol, &written, TRUE);
-            if (!written) {
-                CloseHandle(ol.hEvent);
-                rb_acrt_lowio_unlock_fh(fd);
+        if (!text || type == FILE_TYPE_PIPE) {
+            /* A Ruby thread can be blocked in this pipe while another
+             * holds the GVL and calls dup or binmode on the same fd.
+             * Pin the object, then release the slot before waiting. */
+            int mode_error = errno;
+            bool overlapped = file->overlapped_pipe;
+            HANDLE original = file->handle;
+            HANDLE pinned;
+            BOOL ok = DuplicateHandle(GetCurrentProcess(), original,
+                                      GetCurrentProcess(), &pinned, 0, FALSE,
+                                      DUPLICATE_SAME_ACCESS);
+            DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            crt_release(fd);
+            if (!ok) {
+                errno = map_errno(error);
                 return -1;
             }
+            /* Even a mode query may wait for pending synchronous I/O.
+             * Revalidate the slot before using it as a CRT text pipe. */
+            if ((text || check_pipe) && !pipe_is_overlapped(pinned, overlapped)) {
+                file = text >= 0 ? crt_acquire(fd) : NULL;
+                bool same = file && file->type == FILE_TYPE_PIPE && file->handle == original &&
+                    (!compare_object_handles || compare_object_handles(pinned, original));
+                CloseHandle(pinned);
+                if (!same) {
+                    if (file) crt_release(fd);
+                    errno = text < 0 ? mode_error : EBADF;
+                    return -1;
+                }
+                goto crt_io;
+            }
+            DWORD len = (DWORD)size;
+            for (;;) {
+                result = native_transfer(pinned, type, writing, buf, len, NULL);
+                if (!writing || result != 0) break;
+                /* A nonblocking byte pipe may accept a smaller write. */
+                len /= 2;
+                if (!len) {
+                    errno = EWOULDBLOCK;
+                    result = -1;
+                    break;
+                }
+            }
+            int saved = errno;
+            CloseHandle(pinned);
+            errno = saved;
+            return result;
         }
-        else if (!GetOverlappedResult((HANDLE)_osfhnd(fd), &ol, &written, TRUE)) {
+      crt_io:
+        result = writing ? _write(fd, buf, (unsigned)size) :
+                           _read(fd, buf, (unsigned)size);
+        if (writing && result == -1 && errno == EINVAL)
             errno = map_errno(GetLastError());
-            CloseHandle(ol.hEvent);
-            CancelIo((HANDLE)_osfhnd(fd));
-            rb_acrt_lowio_unlock_fh(fd);
-            return -1;
-        }
     }
-
-    finish_overlapped(&ol, fd, written, offset);
-
-    ret += written;
-    if (written == len) {
-        buf = (const char *)buf + len;
-        if (size > 0)
-            goto retry;
-    }
-    if (ret == 0) {
-        size_t newlen = len / 2;
-        if (newlen > 0) {
-            size += len - newlen;
-            len = newlen;
-            goto retry2;
-        }
-        ret = -1;
-        errno = EWOULDBLOCK;
-    }
-
-    rb_acrt_lowio_unlock_fh(fd);
-
-    return ret;
+    crt_release(fd);
+    return result;
 }
 
 ssize_t
 rb_w32_read(int fd, void *buf, size_t size)
 {
-    return rb_w32_read_internal(fd, buf, size, NULL);
+    return w32_transfer(fd, false, buf, size, NULL);
 }
 
 ssize_t
 rb_w32_write(int fd, const void *buf, size_t size)
 {
-    return rb_w32_write_internal(fd, buf, size, NULL);
+    return w32_transfer(fd, true, (void *)buf, size, NULL);
 }
 
 ssize_t
 rb_w32_pread(int descriptor, void *base, size_t size, rb_off_t offset)
 {
-    return rb_w32_read_internal(descriptor, base, size, &offset);
+    return w32_transfer(descriptor, false, base, size, &offset);
 }
 
 ssize_t
 rb_w32_pwrite(int descriptor, const void *base, size_t size, rb_off_t offset)
 {
-    return rb_w32_write_internal(descriptor, base, size, &offset);
+    return w32_transfer(descriptor, true, (void *)base, size, &offset);
 }
 
 /* License: Ruby's */
@@ -7912,7 +8229,7 @@ rb_w32_write_console(uintptr_t strarg, int fd)
     struct constat *s;
     long len;
 
-    handle = (HANDLE)_osfhnd(fd);
+    handle = (HANDLE)rb_w32_get_osfhandle(fd);
     if (!GetConsoleMode(handle, &dwMode))
         return -1L;
 
@@ -8740,7 +9057,7 @@ fchmod(int fd, int mode)
         LARGE_INTEGER ChangeTime;
         DWORD         FileAttributes;
     } info = {{{0}}, {{0}}, {{0}},}; /* fields with 0 are unchanged */
-    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    HANDLE h = (HANDLE)rb_w32_get_osfhandle(fd);
 
     info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
     if (!(mode & 0200)) info.FileAttributes |= FILE_ATTRIBUTE_READONLY;
@@ -8757,11 +9074,9 @@ rb_w32_isatty(int fd)
 {
     DWORD mode;
 
-    // validate fd by using _get_osfhandle() because we cannot access _nhandle
-    if (_get_osfhandle(fd) == -1) {
-        return 0;
-    }
-    if (!GetConsoleMode((HANDLE)_osfhnd(fd), &mode)) {
+    HANDLE h = (HANDLE)rb_w32_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (!GetConsoleMode(h, &mode)) {
         errno = ENOTTY;
         return 0;
     }
@@ -8792,11 +9107,48 @@ rb_w32_inet_pton(int af, const char *src, void *dst)
     return (inet_pton)(af, src, dst);
 }
 
-/* License: Ruby's */
+int
+rb_w32_fd_text_mode(int fd)
+{
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) return 0;
+    if (!crt_acquire(entry.crt)) return -1;
+    int text = crt_text_mode(entry.crt);
+    crt_release(entry.crt);
+    return text;
+}
+
 char
 rb_w32_fd_is_text(int fd)
 {
-    return _osfile(fd) & FTEXT;
+    return rb_w32_fd_text_mode(fd) > 0;
+}
+
+int
+rb_w32_setmode(int fd, int mode)
+{
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) return O_BINARY;
+    struct crt_file *file = crt_acquire(entry.crt);
+    if (!file) return -1;
+    int old = _setmode(entry.crt, mode);
+    crt_release(entry.crt);
+    return old;
+}
+
+int
+rb_w32_fsync(int fd)
+{
+    int crt = vfd_file(fd);
+    return crt < 0 ? -1 : _commit(crt);
+}
+
+int
+rb_w32_stdio_fd_p(int fd)
+{
+    if (fd < 0 || fd >= VFD_BASE) return 0;
+    struct w32_fd entry = vfd_lookup(fd);
+    return entry.sock == INVALID_SOCKET && entry.crt == fd;
 }
 
 #ifdef HAVE__GMTIME64_S
@@ -8850,34 +9202,49 @@ rb_w32_wrap_io_handle(HANDLE h, int flags)
     int len = sizeof(tmp);
     int r = getsockopt((SOCKET)h, SOL_SOCKET, SO_DEBUG, (char *)&tmp, &len);
     if (r != SOCKET_ERROR || WSAGetLastError() != WSAENOTSOCK) {
-        int f = 0;
-        if (flags & O_NONBLOCK) {
-            flags &= ~O_NONBLOCK;
-            f = O_NONBLOCK;
+        /* A second owner of the same handle could close a reused SOCKET
+         * or replace the shared state of an existing duplicate group. */
+        int fd = -1;
+        thread_exclusive(socklist) {
+            if (socklist && st_lookup(socklist, (st_data_t)h, NULL)) {
+                errno = EBUSY;
+                continue;
+            }
+            fd = vfd_open_socket((SOCKET)h, flags & O_NONBLOCK, VFD_BASE);
         }
-        socklist_insert((SOCKET)h, f);
+        return fd;
     }
     else if (flags & O_NONBLOCK) {
         errno = EINVAL;
         return -1;
     }
-    return rb_w32_open_osfhandle((intptr_t)h, flags);
+    /* The CRT cannot detach a handle. Give it a private duplicate.
+     * unwrap leaves the caller's original open. Ordinary close releases
+     * both. A dup of this fd acquires no rights to the original. */
+    HANDLE copy;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &copy,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        errno = map_errno(GetLastError());
+        return -1;
+    }
+    /* Only the original may be inherited or used by F_GETFD/F_SETFD. */
+    return crt_adopt(copy, flags | O_NOINHERIT, false, h);
 }
 
 /* License: Ruby's */
 int
 rb_w32_unwrap_io_handle(int fd)
 {
-    SOCKET sock = TO_SOCKET(fd);
-    _set_osfhnd(fd, (SOCKET)INVALID_HANDLE_VALUE);
-    if (!is_socket(sock)) {
-        UnlockFile((HANDLE)sock, 0, 0, LK_LEN, LK_LEN);
-        constat_delete((HANDLE)sock);
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) {
+        entry = vfd_take(fd);
+        return entry.crt < 0 ? 0 : _close(entry.crt);
     }
-    else {
-        socklist_delete(&sock, NULL);
+    if (entry.crt < 0 || fd >= VFD_BASE) {
+        errno = EBADF;
+        return -1;
     }
-    return _close(fd);
+    return crt_close_fd(entry.crt, true);
 }
 
 #if !defined(__MINGW64__) && defined(__MINGW64_VERSION_MAJOR)

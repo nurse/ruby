@@ -2314,10 +2314,11 @@ static VALUE
 console_ttyname(VALUE io)
 {
     int fd = rb_io_descriptor(io);
-    if (!isatty(fd)) return Qnil;
 # if defined _WIN32
+    if (!rb_w32_isatty(fd)) return Qnil;
     return rb_usascii_str_new_lit("con");
 # elif defined HAVE_TTYNAME_R
+    if (!isatty(fd)) return Qnil;
     {
 # ifdef TTYNAME_R_RETURNS_CHAR_P
 #   define ttyname_r(fd, name, size) (ttyname_r(fd, name, size) == NULL ? errno : 0)
@@ -2344,6 +2345,7 @@ console_ttyname(VALUE io)
 	UNREACHABLE_RETURN(Qnil);
     }
 # elif defined HAVE_TTYNAME
+    if (!isatty(fd)) return Qnil;
     {
 	const char *tn = ttyname(fd);
 	if (!tn) {

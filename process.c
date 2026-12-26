@@ -483,7 +483,11 @@ parent_redirect_close(int fd)
 }
 
 #else
+#ifdef _WIN32
+#define redirect_dup(oldfd) rb_cloexec_dup(oldfd)
+#else
 #define redirect_dup(oldfd) dup(oldfd)
+#endif
 #define redirect_dup2(oldfd, newfd) dup2((oldfd), (newfd))
 #define redirect_cloexec_dup(oldfd) rb_cloexec_dup(oldfd)
 #define redirect_cloexec_dup2(oldfd, newfd) rb_cloexec_dup2((oldfd), (newfd))

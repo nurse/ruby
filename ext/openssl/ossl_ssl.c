@@ -29,7 +29,7 @@
 #endif
 
 #ifdef _WIN32
-#  define TO_SOCKET(s) _get_osfhandle(s)
+#  define TO_SOCKET(s) rb_w32_get_osfhandle(s)
 #else
 #  define TO_SOCKET(s) (s)
 #endif

@@ -384,7 +384,8 @@ extern int rb_w32_utruncate(const char *path, rb_off_t length);
 
 #undef HAVE_FTRUNCATE
 #define HAVE_FTRUNCATE 1
-#if defined HAVE_FTRUNCATE64
+#undef ftruncate
+#if defined HAVE_FTRUNCATE64 && !defined RUBY_EXPORT
 #define ftruncate ftruncate64
 #else
 #define ftruncate rb_w32_ftruncate
@@ -555,7 +556,7 @@ extern char *rb_w32_strerror(int);
 #undef FD_SET
 #define FD_SET(fd, set)	do {\
     unsigned int i;\
-    SOCKET s = _get_osfhandle(fd);\
+    SOCKET s = rb_w32_get_osfhandle(fd);\
 \
     for (i = 0; i < (set)->fd_count; i++) {\
         if ((set)->fd_array[i] == s) {\

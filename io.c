@@ -173,6 +173,8 @@ off_t __syscall(quad_t number, ...);
 #undef rename
 #define rename(f, t)	rb_w32_urename((f), (t))
 #include "win32/file.h"
+#undef setmode
+#define setmode(fd, mode) rb_w32_setmode((fd), (mode))
 #endif
 
 VALUE rb_cIO;
@@ -370,6 +372,9 @@ int
 rb_cloexec_dup(int oldfd)
 {
     /* Don't allocate standard file descriptors: 0, 1, 2 */
+#ifdef _WIN32
+    if (rb_w32_is_socket(oldfd)) return rb_cloexec_fcntl_dupfd(oldfd, RB_W32_VFD_BASE);
+#endif
     return rb_cloexec_fcntl_dupfd(oldfd, 3);
 }
 
@@ -406,7 +411,11 @@ rb_cloexec_dup2(int oldfd, int newfd)
             if (abandon_dup3()) return ret;
         }
 #endif
+#ifdef _WIN32
+        ret = rb_w32_cloexec_dup2(oldfd, newfd);
+#else
         ret = dup2(oldfd, newfd);
+#endif
         if (ret < 0) return ret;
     }
     rb_maygvl_fd_fix_cloexec(ret);
@@ -597,6 +606,27 @@ rb_sys_fail_on_write(rb_io_t *fptr)
 # define RUBY_CRLF_ENVIRONMENT 0
 #endif
 
+static void
+io_unread_bytes(rb_io_t *fptr, bool discard_rbuf)
+{
+    rb_off_t r;
+    rb_io_check_closed(fptr);
+    if (fptr->rbuf.len == 0 || fptr->mode & FMODE_DUPLEX)
+        return;
+    /* xxx: target position may be negative if buffer is filled by ungetc */
+    errno = 0;
+    r = lseek(fptr->fd, -fptr->rbuf.len, SEEK_CUR);
+    if (r < 0 && errno) {
+        if (errno == ESPIPE)
+            fptr->mode |= FMODE_DUPLEX;
+        if (!discard_rbuf) return;
+    }
+    fptr->rbuf.off = 0;
+    fptr->rbuf.len = 0;
+    clear_codeconv(fptr);
+    return;
+}
+
 #if RUBY_CRLF_ENVIRONMENT
 /* Windows */
 # define DEFAULT_TEXTMODE FMODE_TEXTMODE
@@ -641,7 +671,7 @@ rb_sys_fail_on_write(rb_io_t *fptr)
  * IO unread with taking care of removed '\r' in text mode.
  */
 static void
-io_unread(rb_io_t *fptr, bool discard_rbuf)
+io_unread_buffer(rb_io_t *fptr, bool discard_rbuf, bool switching)
 {
     rb_off_t r, pos;
     ssize_t read_size;
@@ -656,29 +686,30 @@ io_unread(rb_io_t *fptr, bool discard_rbuf)
         return;
     }
 
-    errno = 0;
-    if (!rb_w32_fd_is_text(fptr->fd)) {
-        r = lseek(fptr->fd, -fptr->rbuf.len, SEEK_CUR);
-        if (r < 0 && errno) {
-            if (errno == ESPIPE)
-                fptr->mode |= FMODE_DUPLEX;
-            if (!discard_rbuf) return;
-        }
-
-        goto end;
+    /* With no LF or trailing CR there is no translation to undo.
+     * When switching modes, defer a byte-only rewind until _setmode
+     * tells us whether this was text. A binary buffer may have pushback. */
+    p = fptr->rbuf.ptr + fptr->rbuf.off;
+    bool trailing_cr = fptr->rbuf.ptr[fptr->rbuf.capa - 1] == '\r';
+    int text = (trailing_cr || memchr(p, '\n', fptr->rbuf.len)) ?
+        rb_w32_fd_text_mode(fptr->fd) : 0;
+    if (text < 0 && errno != EMFILE) rb_sys_fail_path(fptr->pathv);
+    if (!text) {
+        if (!switching) io_unread_bytes(fptr, discard_rbuf);
+        return;
     }
-
+    errno = 0;
     pos = lseek(fptr->fd, 0, SEEK_CUR);
     if (pos < 0 && errno) {
         if (errno == ESPIPE)
             fptr->mode |= FMODE_DUPLEX;
-        if (!discard_rbuf) goto end;
+        if (text < 0 && !discard_rbuf) return;
+        goto end;
     }
 
     /* add extra offset for removed '\r' in rbuf */
     extra_max = (pos - fptr->rbuf.len < fptr->rbuf.len) ?
         (long)(pos - fptr->rbuf.len) : fptr->rbuf.len;
-    p = fptr->rbuf.ptr + fptr->rbuf.off;
 
     for (i = 0; i < fptr->rbuf.len; i++) {
         if (*p == '\n') newlines++;
@@ -687,20 +718,28 @@ io_unread(rb_io_t *fptr, bool discard_rbuf)
     }
 
     /* if the end of rbuf is '\r', rbuf doesn't have '\r' within rbuf.len */
-    if (*(fptr->rbuf.ptr + fptr->rbuf.capa - 1) == '\r' &&
-        newlines < pos - fptr->rbuf.len) {
+    if (trailing_cr && newlines < pos - fptr->rbuf.len) {
         newlines++;
     }
 
-    buf = ALLOC_N(char, fptr->rbuf.len + newlines);
+    /* If the CRT could not allocate a mode probe, let the same CRT
+     * read determine the physical length. A binary read returns every
+     * byte, so a single trial suffices even for newline-heavy data. */
+    buf = ALLOC_N(char, (size_t)fptr->rbuf.len + newlines);
     while (newlines >= 0) {
+        if (!newlines && text < 0 && switching) {
+            /* No translation. Keep pushed-back binary bytes, too. */
+            free(buf);
+            if (lseek(fptr->fd, pos, SEEK_SET) < 0) rb_sys_fail_path(fptr->pathv);
+            return;
+        }
         r = lseek(fptr->fd, pos - fptr->rbuf.len - newlines, SEEK_SET);
         if (newlines == 0) break;
         if (r < 0) {
             newlines--;
             continue;
         }
-        read_size = _read(fptr->fd, buf, fptr->rbuf.len + newlines);
+        read_size = read(fptr->fd, buf, (size_t)fptr->rbuf.len + newlines);
         if (read_size < 0) {
             int e = errno;
             free(buf);
@@ -709,6 +748,9 @@ io_unread(rb_io_t *fptr, bool discard_rbuf)
         if (read_size == fptr->rbuf.len) {
             lseek(fptr->fd, r, SEEK_SET);
             break;
+        }
+        else if ((size_t)read_size == (size_t)fptr->rbuf.len + newlines) {
+            newlines = 0;
         }
         else {
             newlines--;
@@ -722,6 +764,12 @@ io_unread(rb_io_t *fptr, bool discard_rbuf)
     return;
 }
 
+static void
+io_unread(rb_io_t *fptr, bool discard_rbuf)
+{
+    io_unread_buffer(fptr, discard_rbuf, false);
+}
+
 /*
  * We use io_seek to back cursor position when changing mode from text to binary,
  * but stdin and pipe cannot seek back. Stdin and pipe read should use encoding
@@ -732,13 +780,14 @@ io_unread(rb_io_t *fptr, bool discard_rbuf)
 static inline int
 set_binary_mode_with_seek_cur(rb_io_t *fptr)
 {
-    if (!rb_w32_fd_is_text(fptr->fd)) return O_BINARY;
-
-    if (fptr->rbuf.len == 0 || fptr->mode & FMODE_DUPLEX) {
-        return setmode(fptr->fd, O_BINARY);
+    if (fptr->rbuf.len && !(fptr->mode & FMODE_DUPLEX)) {
+        if (io_fflush(fptr) < 0) rb_sys_fail_on_write(fptr);
+        io_unread_buffer(fptr, false, true);
     }
-    flush_before_seek(fptr, false);
-    return setmode(fptr->fd, O_BINARY);
+    int old = setmode(fptr->fd, O_BINARY);
+    if (old != -1 && old != O_BINARY && fptr->rbuf.len)
+        io_unread_bytes(fptr, false);
+    return old;
 }
 #define SET_BINARY_MODE_WITH_SEEK_CUR(fptr) set_binary_mode_with_seek_cur(fptr)
 
@@ -935,25 +984,10 @@ rb_io_s_try_convert(VALUE dummy, VALUE io)
 }
 
 #if !RUBY_CRLF_ENVIRONMENT
-static void
+static inline void
 io_unread(rb_io_t *fptr, bool discard_rbuf)
 {
-    rb_off_t r;
-    rb_io_check_closed(fptr);
-    if (fptr->rbuf.len == 0 || fptr->mode & FMODE_DUPLEX)
-        return;
-    /* xxx: target position may be negative if buffer is filled by ungetc */
-    errno = 0;
-    r = lseek(fptr->fd, -fptr->rbuf.len, SEEK_CUR);
-    if (r < 0 && errno) {
-        if (errno == ESPIPE)
-            fptr->mode |= FMODE_DUPLEX;
-        if (!discard_rbuf) return;
-    }
-    fptr->rbuf.off = 0;
-    fptr->rbuf.len = 0;
-    clear_codeconv(fptr);
-    return;
+    io_unread_bytes(fptr, discard_rbuf);
 }
 #endif
 
@@ -2510,8 +2544,10 @@ nogvl_fsync(void *ptr)
 #ifdef _WIN32
     if (GetFileType((HANDLE)rb_w32_get_osfhandle(fptr->fd)) != FILE_TYPE_DISK)
         return 0;
-#endif
+    return (VALUE)rb_w32_fsync(fptr->fd);
+#else
     return (VALUE)fsync(fptr->fd);
+#endif
 }
 #endif
 
@@ -2782,6 +2818,10 @@ io_fillbuf(rb_io_t *fptr)
     }
     if (fptr->rbuf.len == 0) {
       retry:
+#if RUBY_CRLF_ENVIRONMENT
+        /* A short read must not pick up a trailing CR from the previous fill. */
+        fptr->rbuf.ptr[fptr->rbuf.capa - 1] = 0;
+#endif
         r = rb_io_read_memory(fptr, fptr->rbuf.ptr, fptr->rbuf.capa);
 
         if (r < 0) {
@@ -2855,7 +2895,10 @@ rb_io_eof(VALUE io)
     READ_CHECK(fptr);
 #if RUBY_CRLF_ENVIRONMENT
     if (!NEED_READCONV(fptr) && NEED_NEWLINE_DECORATOR_ON_READ(fptr)) {
-        return RBOOL(eof(fptr->fd));
+#ifdef _WIN32
+        if (rb_w32_stdio_fd_p(fptr->fd))
+#endif
+            return RBOOL(eof(fptr->fd));
     }
 #endif
     if (io_fillbuf(fptr) >= 0) return Qfalse;
@@ -7435,6 +7478,12 @@ fdopen_internal(int fd, const char *modestr)
 #if defined(__sun)
     errno = 0;
 #endif
+#ifdef _WIN32
+    if (!rb_w32_stdio_fd_p(fd)) {
+        errno = EBADF;
+        return NULL;
+    }
+#endif
     file = fdopen(fd, modestr);
     if (!file) {
 #ifdef _WIN32
@@ -9750,6 +9799,10 @@ rb_io_prep_stderr(void)
 FILE *
 rb_io_stdio_file(rb_io_t *fptr)
 {
+#ifdef _WIN32
+    if (fptr->stdio_file && !rb_w32_stdio_fd_p(fptr->fd))
+        rb_raise(rb_eIOError, "cannot use a socket as a CRT stream");
+#endif
     if (!fptr->stdio_file) {
         int oflags = rb_io_fmode_oflags(fptr->mode) & ~O_EXCL;
         fptr->stdio_file = rb_fdopen(fptr->fd, rb_io_oflags_modestr(oflags));

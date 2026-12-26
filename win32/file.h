@@ -45,6 +45,13 @@ int rb_w32_uunlink_recursive(const char *path, bool multi_fs);
 int fchmod(int fd, int mode);
 #define HAVE_FCHMOD 0
 
+#define RB_W32_VFD_BASE 65536
+int rb_w32_cloexec_dup2(int oldfd, int newfd);
+int rb_w32_fd_text_mode(int fd);
+int rb_w32_setmode(int fd, int mode);
+int rb_w32_fsync(int fd);
+int rb_w32_stdio_fd_p(int fd);
+void rb_w32_release_stdio_socket(int fd);
 UINT rb_w32_filecp(void);
 WCHAR *rb_w32_home_dir(void);
 VALUE rb_w32_getcwdofdrv(int drv);

@@ -719,6 +719,7 @@ rb_freopen(VALUE fname, const char *mode, FILE *file)
     RB_GC_GUARD(fname);
     {
         FILE *newfp = 0;
+        rb_w32_release_stdio_socket(fileno(file));
         e = _wfreopen_s(&newfp, wname, wmode, file);
     }
     ALLOCV_END(wtmp);
