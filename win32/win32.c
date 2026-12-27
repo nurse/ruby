@@ -2614,30 +2614,14 @@ rb_w32_closedir(DIR *dirp)
 #endif
 
 /*
- * Keep CRT descriptors for files and pipes. The CRT owns the underlying
- * HANDLE. Only the state needed to cross between Win32 and the CRT lives
- * here. The caller passes a resolved CRT fd, never a virtual socket fd.
- *
- * The lock order is socklist (if needed), slots in numeric order, then
- * position or inheritance. Do not take socklist during a blocking I/O.
+ * The CRT owns ordinary descriptors. Only remember which lock protects
+ * the current position shared by a family of dup'd descriptors. A zero
+ * entry selects the descriptor's own lock. Copies store the resolved
+ * index plus one, never a link to a descriptor that might be reused.
+ * Reuse may serialize unrelated files, but cannot invalidate a lock.
  */
-struct crt_file {
-    HANDLE handle;
-    HANDLE wrapped;             /* original retained until close or unwrap */
-    SRWLOCK *position;          /* shared by dup siblings of a disk file */
-    DWORD type;
-    bool overlapped_pipe;
-};
-
-struct crt_slot {
-    SRWLOCK lock;
-    struct crt_file file;
-};
-
 #define CRT_FD_LIMIT 8192
-static struct crt_slot crt_slots[CRT_FD_LIMIT];
-/* A reused index can serialize two unrelated disk files, but the lock
- * remains valid after the first descriptor of a dup family is closed. */
+static volatile SHORT position_ids[CRT_FD_LIMIT];
 static SRWLOCK disk_positions[CRT_FD_LIMIT];
 
 static bool
@@ -2648,95 +2632,123 @@ crt_fd_in_range(int fd)
     return false;
 }
 
+static int
+position_id(int fd)
+{
+    SHORT id = InterlockedCompareExchange16(&position_ids[fd], 0, 0);
+    return id ? id - 1 : fd;
+}
+
+/* Lock both sides of dup2 in index order, once for siblings. A waiter
+ * may have raced with another dup2, so check the mapping after locking.
+ * The order is socklist (if needed), positions, then inheritance. */
+static SRWLOCK *
+lock_positions(int fd, int target, SRWLOCK **other)
+{
+    for (;;) {
+        int a = position_id(fd);
+        int b = target == fd ? a : position_id(target);
+        AcquireSRWLockExclusive(&disk_positions[min(a, b)]);
+        if (a != b) AcquireSRWLockExclusive(&disk_positions[max(a, b)]);
+        if (position_id(fd) == a && (target == fd || position_id(target) == b)) {
+            if (other) *other = a == b ? NULL : &disk_positions[b];
+            return &disk_positions[a];
+        }
+        if (a != b) ReleaseSRWLockExclusive(&disk_positions[max(a, b)]);
+        ReleaseSRWLockExclusive(&disk_positions[min(a, b)]);
+    }
+}
+
+static SRWLOCK *
+lock_position(int fd)
+{
+    if (!crt_fd_in_range(fd)) return NULL;
+    return lock_positions(fd, fd, NULL);
+}
+
 static void
-crt_forget(struct crt_file *file, bool detach)
+set_position_lock(int fd, SRWLOCK *lock)
 {
-    if (!detach && file->wrapped) CloseHandle(file->wrapped);
-    memset(file, 0, sizeof(*file));
+    SHORT id = lock ? (SHORT)(lock - disk_positions + 1) : 0;
+    /* MinGW exposes InterlockedCompareExchange16 but not Exchange16. */
+    SHORT previous = 0, expected;
+    do {
+        expected = previous;
+        previous = InterlockedCompareExchange16(&position_ids[fd], id, expected);
+    } while (previous != expected);
 }
 
-/* Handle values can be recycled behind our back by an extension.
- * When available, check that the private fd still refers to the same
- * kernel object as the original handle before exposing or closing it. */
-static bool
-crt_same_wrap(const struct crt_file *file, HANDLE handle)
+static HANDLE
+crt_handle(int fd)
 {
-    return file->wrapped && file->handle == handle &&
-           (!compare_object_handles || compare_object_handles(handle, file->wrapped));
+    intptr_t h = _get_osfhandle(fd);
+    if (h != -1 && h != -2) return (HANDLE)h;
+    errno = EBADF;
+    return INVALID_HANDLE_VALUE;
 }
 
-/* For an ordinary descriptor the public and CRT handles are identical.
- * A wrapped descriptor exposes the original through the Ruby API. */
+/* Only rb_w32_wrap_io_handle needs to remember a second, caller-owned
+ * handle. Allocate pages on first use and keep their addresses stable.
+ * Individual entries are protected by the descriptor's position lock. */
+struct wrapped_handle {
+    HANDLE copy, original;
+};
+#define WRAP_PAGE_SIZE 64
+static PVOID volatile wrap_pages[CRT_FD_LIMIT / WRAP_PAGE_SIZE];
+
+static struct wrapped_handle *
+wrap_slot(int fd, bool create)
+{
+    PVOID volatile *page = &wrap_pages[fd / WRAP_PAGE_SIZE];
+    struct wrapped_handle *slots = InterlockedCompareExchangePointer(page, NULL, NULL);
+    if (!slots && create) {
+        slots = calloc(WRAP_PAGE_SIZE, sizeof(*slots));
+        if (!slots) return NULL;
+        void *prev = InterlockedCompareExchangePointer(page, slots, NULL);
+        if (prev) {
+            free(slots);
+            slots = prev;
+        }
+    }
+    return slots ? &slots[fd % WRAP_PAGE_SIZE] : NULL;
+}
+
+/* A native extension may replace the CRT fd and even reuse its HANDLE. */
+static struct wrapped_handle *
+crt_wrap(int fd)
+{
+    struct wrapped_handle *wrap = wrap_slot(fd, false);
+    if (!wrap || !wrap->original) return NULL;
+    if ((HANDLE)_get_osfhandle(fd) != wrap->copy ||
+        (compare_object_handles && !compare_object_handles(wrap->copy, wrap->original))) {
+        wrap->original = NULL;
+        return NULL;
+    }
+    return wrap;
+}
+
+static void
+forget_wrap(struct wrapped_handle *wrap, bool detach)
+{
+    if (!wrap) return;
+    if (!detach) CloseHandle(wrap->original);
+    wrap->original = NULL;
+}
+
 static intptr_t
 crt_public_handle(int fd)
 {
-    if (!crt_fd_in_range(fd)) return -1;
-    struct crt_slot *slot = &crt_slots[fd];
-    AcquireSRWLockShared(&slot->lock);
-    intptr_t h = _get_osfhandle(fd);
-    if (h != -1 && h != -2 && crt_same_wrap(&slot->file, (HANDLE)h))
-        h = (intptr_t)slot->file.wrapped;
-    ReleaseSRWLockShared(&slot->lock);
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return -1;
+    struct wrapped_handle *wrap = crt_wrap(fd);
+    intptr_t h = wrap ? (intptr_t)wrap->original : _get_osfhandle(fd);
+    ReleaseSRWLockExclusive(lock);
     return h;
-}
-
-static struct crt_file *
-crt_refresh(int fd)
-{
-    struct crt_file *file = &crt_slots[fd].file;
-    intptr_t handle = _get_osfhandle(fd);
-    if (handle == -1 || handle == -2) {
-        errno = EBADF;
-        return NULL;
-    }
-    /* A native extension can reuse both numbers. Recheck the type so a
-     * newly opened disk file never takes the overlapped pipe path. */
-    DWORD type = GetFileType((HANDLE)handle);
-    if (file->handle != (HANDLE)handle || file->type != type ||
-        (file->wrapped && !crt_same_wrap(file, (HANDLE)handle))) {
-        crt_forget(file, true);
-        file->handle = (HANDLE)handle;
-        file->type = type;
-        if (file->type == FILE_TYPE_DISK) file->position = &disk_positions[fd];
-    }
-    return file;
-}
-
-static struct crt_file *
-crt_acquire(int fd)
-{
-    if (!crt_fd_in_range(fd)) return NULL;
-    AcquireSRWLockExclusive(&crt_slots[fd].lock);
-    struct crt_file *file = crt_refresh(fd);
-    if (!file) ReleaseSRWLockExclusive(&crt_slots[fd].lock);
-    return file;
-}
-
-static void
-crt_release(int fd)
-{
-    ReleaseSRWLockExclusive(&crt_slots[fd].lock);
-}
-
-static void
-crt_register(int fd, bool overlapped_pipe, HANDLE wrapped)
-{
-    if (!crt_fd_in_range(fd)) return;
-    AcquireSRWLockExclusive(&crt_slots[fd].lock);
-    /* Always reset metadata on a known open. Windows can reuse both
-     * the CRT descriptor and the numerical value of a HANDLE. */
-    struct crt_file *file = &crt_slots[fd].file;
-    file->handle = (HANDLE)_get_osfhandle(fd);
-    file->type = GetFileType(file->handle);
-    file->position = file->type == FILE_TYPE_DISK ? &disk_positions[fd] : NULL;
-    file->overlapped_pipe = overlapped_pipe;
-    file->wrapped = wrapped;
-    crt_release(fd);
 }
 
 /* Consume an owned handle on both success and failure. */
 static int
-crt_adopt(HANDLE h, int flags, bool overlapped_pipe, HANDLE wrapped)
+crt_adopt(HANDLE h, int flags, HANDLE wrapped)
 {
     int fd = _open_osfhandle((intptr_t)h, flags);
     if (fd < 0) {
@@ -2750,26 +2762,43 @@ crt_adopt(HANDLE h, int flags, bool overlapped_pipe, HANDLE wrapped)
         errno = EMFILE;
         return -1;
     }
-    crt_register(fd, overlapped_pipe, wrapped);
+    if (wrapped) {
+        SRWLOCK *lock = lock_position(fd);
+        struct wrapped_handle *wrap = wrap_slot(fd, true);
+        if (!wrap) {
+            ReleaseSRWLockExclusive(lock);
+            _close(fd);
+            errno = ENOMEM;
+            return -1;
+        }
+        wrap->copy = h;
+        wrap->original = wrapped;
+        ReleaseSRWLockExclusive(lock);
+    }
+    set_position_lock(fd, NULL);
     return fd;
 }
 
 static int
 crt_close_fd(int fd, bool detach)
 {
-    struct crt_file *file = crt_acquire(fd);
-    if (!file) return -1;
-    if (detach && !file->wrapped) {
-        crt_release(fd);
-        errno = EINVAL;
-        return -1;
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return -1;
+    struct wrapped_handle *wrap = crt_wrap(fd);
+    HANDLE h = wrap ? wrap->original : crt_handle(fd);
+    int result = -1;
+    if (h != INVALID_HANDLE_VALUE) {
+        if (detach && !wrap) {
+            errno = EINVAL;
+        }
+        else {
+            UnlockFile(h, 0, 0, LK_LEN, LK_LEN);
+            constat_delete(h);
+            result = _close(fd);
+            if (result == 0) forget_wrap(wrap, detach);
+        }
     }
-    HANDLE h = file->wrapped ? file->wrapped : file->handle;
-    UnlockFile(h, 0, 0, LK_LEN, LK_LEN);
-    constat_delete(h);
-    int result = _close(fd);
-    if (result == 0) crt_forget(file, detach);
-    crt_release(fd);
+    ReleaseSRWLockExclusive(lock);
     return result;
 }
 
@@ -2777,10 +2806,10 @@ crt_close_fd(int fd, bool detach)
 static void
 crt_forget_stream(int fd)
 {
-    struct crt_file *file = crt_acquire(fd);
-    if (!file) return;
-    crt_forget(file, false);
-    crt_release(fd);
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return;
+    forget_wrap(crt_wrap(fd), false);
+    ReleaseSRWLockExclusive(lock);
 }
 
 /* Some CRT versions report _O_WTEXT for an old _O_U8TEXT mode.
@@ -2811,7 +2840,7 @@ init_mode_probe(int fd)
 #endif
 }
 
-/* The caller owns the CRT slot lock. Observe changes made by external
+/* The caller holds the position lock. Observe changes made by external
  * _setmode calls, including after a native _dup2. An exact round trip
  * needs no spare fd. Restore a text mode before releasing the lock. */
 static int
@@ -2862,15 +2891,6 @@ crt_dup_min(int fd, int minfd)
     return copy;
 }
 
-static void
-crt_copy_state(int target, const struct crt_file *source)
-{
-    struct crt_file *file = &crt_slots[target].file;
-    *file = *source;
-    file->handle = (HANDLE)_get_osfhandle(target);
-    file->wrapped = NULL;
-}
-
 static int
 crt_dup_file(int fd, int minfd, bool cloexec)
 {
@@ -2878,9 +2898,8 @@ crt_dup_file(int fd, int minfd, bool cloexec)
         errno = EMFILE;
         return -1;
     }
-    struct crt_file *file = crt_acquire(fd);
-    if (!file) return -1;
-    struct crt_file source = *file;
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return -1;
     AcquireSRWLockShared(&inherit_lock);
     int copy = crt_dup_min(fd, minfd);
     if (copy >= CRT_FD_LIMIT) {
@@ -2895,13 +2914,9 @@ crt_dup_file(int fd, int minfd, bool cloexec)
         errno = error;
         copy = -1;
     }
+    if (copy >= 0) set_position_lock(copy, lock);
     ReleaseSRWLockShared(&inherit_lock);
-    crt_release(fd);
-    if (copy >= 0) {
-        AcquireSRWLockExclusive(&crt_slots[copy].lock);
-        crt_copy_state(copy, &source);
-        crt_release(copy);
-    }
+    ReleaseSRWLockExclusive(lock);
     return copy;
 }
 
@@ -2909,35 +2924,30 @@ static int
 crt_dup2_file(int fd, int target, bool cloexec)
 {
     if (!crt_fd_in_range(fd) || !crt_fd_in_range(target)) return -1;
-    if (fd == target) {
-        struct crt_file *file = crt_acquire(fd);
-        if (!file) return -1;
-        crt_release(fd);
-        return 0;
-    }
-    AcquireSRWLockExclusive(&crt_slots[min(fd, target)].lock);
-    AcquireSRWLockExclusive(&crt_slots[max(fd, target)].lock);
-    struct crt_file *source = crt_refresh(fd);
-    struct crt_file *old = &crt_slots[target].file;
-    bool wrapped = old->wrapped && crt_same_wrap(old, (HANDLE)_get_osfhandle(target));
+    if (fd == target) return crt_handle(fd) == INVALID_HANDLE_VALUE ? -1 : 0;
+    SRWLOCK *other;
+    SRWLOCK *lock = lock_positions(fd, target, &other);
+    struct wrapped_handle *old = crt_wrap(target);
     /* Do not allow CreateProcessW to inherit an intermediate _dup2
      * handle while it is being made close-on-exec. */
     AcquireSRWLockExclusive(&inherit_lock);
-    int ret = source ? _dup2(fd, target) : -1;
+    int ret = _dup2(fd, target);
     if (ret == 0) {
-        crt_forget(old, !wrapped);
-        crt_copy_state(target, source);
-        if (cloexec && !SetHandleInformation(old->handle, HANDLE_FLAG_INHERIT, 0)) {
+        forget_wrap(old, false);
+        if (cloexec && !SetHandleInformation((HANDLE)_get_osfhandle(target),
+                                             HANDLE_FLAG_INHERIT, 0)) {
             int error = map_errno(GetLastError());
             _close(target);
-            crt_forget(old, false);
             errno = error;
             ret = -1;
         }
+        else {
+            set_position_lock(target, lock);
+        }
     }
     ReleaseSRWLockExclusive(&inherit_lock);
-    crt_release(max(fd, target));
-    crt_release(min(fd, target));
+    if (other) ReleaseSRWLockExclusive(other);
+    ReleaseSRWLockExclusive(lock);
     return ret;
 }
 
@@ -6733,12 +6743,10 @@ rb_w32_lseek(int fd, rb_off_t ofs, int whence)
         return -1;
     }
     fd = vfd_file(fd);
-    struct crt_file *file = crt_acquire(fd);
-    if (!file) return -1;
-    if (file->position) AcquireSRWLockExclusive(file->position);
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return -1;
     rb_off_t pos = _lseeki64(fd, ofs, whence);
-    if (file->position) ReleaseSRWLockExclusive(file->position);
-    crt_release(fd);
+    ReleaseSRWLockExclusive(lock);
     return pos;
 }
 
@@ -6775,29 +6783,18 @@ rb_w32_uaccess(const char *path, int mode)
 static int
 rb_chsize(HANDLE h, rb_off_t size)
 {
-    long upos, lpos, usize, lsize;
-    int ret = -1;
-    DWORD e;
-
-    if ((lpos = SetFilePointer(h, 0, (upos = 0, &upos), SEEK_CUR)) == -1L &&
-        (e = GetLastError())) {
-        errno = map_errno(e);
+    /* FileEndOfFileInfo leaves the shared file position alone. */
+    FILE_END_OF_FILE_INFO info;
+    if (size < 0) {
+        errno = EINVAL;
         return -1;
     }
-    usize = (long)(size >> 32);
-    lsize = (long)size;
-    if (SetFilePointer(h, lsize, &usize, SEEK_SET) == (DWORD)-1L &&
-        (e = GetLastError())) {
-        errno = map_errno(e);
-    }
-    else if (!SetEndOfFile(h)) {
+    info.EndOfFile.QuadPart = size;
+    if (!SetFileInformationByHandle(h, FileEndOfFileInfo, &info, sizeof(info))) {
         errno = map_errno(GetLastError());
+        return -1;
     }
-    else {
-        ret = 0;
-    }
-    SetFilePointer(h, lpos, &upos, SEEK_SET);
-    return ret;
+    return 0;
 }
 
 /* License: Ruby's */
@@ -7080,7 +7077,7 @@ close_backing_fd(int crt)
 /* A low target must stay occupied in the CRT even if its new value is
  * a socket. This is the exceptional case, not the socket creation path. */
 static int
-reserve_socket_fd_locked(int target)
+reserve_socket_fd_locked(int target, struct wrapped_handle *wrap)
 {
     int tmp = _open("NUL", _O_RDWR | _O_BINARY | _O_NOINHERIT);
     if (tmp < 0) return -1;
@@ -7111,7 +7108,7 @@ reserve_socket_fd_locked(int target)
         }
         else if (_dup2(backup, target) == 0) {
             /* The restored CRT descriptor has a new handle value. */
-            crt_slots[target].file.handle = (HANDLE)_get_osfhandle(target);
+            if (wrap) wrap->copy = (HANDLE)_get_osfhandle(target);
             SetHandleInformation((HANDLE)_get_osfhandle(target), HANDLE_FLAG_INHERIT,
                                  flags & HANDLE_FLAG_INHERIT);
         }
@@ -7131,15 +7128,14 @@ reserve_socket_fd_locked(int target)
 static int
 reserve_socket_fd(int target)
 {
-    if (!crt_fd_in_range(target)) return -1;
-    AcquireSRWLockExclusive(&crt_slots[target].lock);
+    SRWLOCK *lock = lock_position(target);
+    if (!lock) return -1;
+    struct wrapped_handle *old = crt_wrap(target);
     AcquireSRWLockExclusive(&inherit_lock);
-    struct crt_file *old = &crt_slots[target].file;
-    bool wrapped = old->wrapped && crt_same_wrap(old, (HANDLE)_get_osfhandle(target));
-    int result = reserve_socket_fd_locked(target);
+    int result = reserve_socket_fd_locked(target, old);
     ReleaseSRWLockExclusive(&inherit_lock);
-    if (result == 0) crt_forget(old, !wrapped);
-    crt_release(target);
+    if (result == 0) forget_wrap(old, false);
+    ReleaseSRWLockExclusive(lock);
     return result;
 }
 
@@ -7322,7 +7318,7 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
     if ((oflag & O_TEXT) || !(oflag & O_BINARY) ||
         (!share_delete && (oflag & (O_CREAT | O_TRUNC | O_TEMPORARY)))) {
         fd = _wopen(file, oflag, pmode);
-        if (fd >= 0) crt_register(fd, false, NULL);
+        if (fd >= 0 && crt_fd_in_range(fd)) set_position_lock(fd, NULL);
         if (fd == -1) {
             switch (errno) {
               case EACCES:
@@ -7438,7 +7434,7 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
     }
     bool disk = GetFileType(h) == FILE_TYPE_DISK;
     if (disk) flags |= oflag & O_APPEND;
-    fd = crt_adopt(h, flags, false, NULL);
+    fd = crt_adopt(h, flags, NULL);
     if (fd >= 0 && disk && truncate && !SetEndOfFile(h)) {
         int error = map_errno(GetLastError());
         crt_close_fd(fd, false);
@@ -7560,14 +7556,14 @@ rb_w32_pipe(int fds[2])
         break;
     }
 
-    fdRead = crt_adopt(hRead, O_BINARY | O_NOINHERIT | O_RDONLY, true, NULL);
+    fdRead = crt_adopt(hRead, O_BINARY | O_NOINHERIT | O_RDONLY, NULL);
     if (fdRead < 0) {
         int error = errno;
         CloseHandle(hWrite);
         errno = error;
         return -1;
     }
-    fdWrite = crt_adopt(hWrite, O_BINARY | O_NOINHERIT | O_WRONLY, true, NULL);
+    fdWrite = crt_adopt(hWrite, O_BINARY | O_NOINHERIT | O_WRONLY, NULL);
     if (fdWrite < 0) {
         int error = errno;
         crt_close_fd(fdRead, false);
@@ -7997,9 +7993,8 @@ rb_w32_close(int fd)
     return 0;
 }
 
-/* Native I/O for overlapped pipes, binary devices and positional
- * operations. A cancelled operation still owns the buffer until it has
- * completed. Never wait with a table or process-wide lock held. */
+/* Native I/O for pipes and positional operations. A cancelled operation
+ * owns the buffer until completion. Never wait with a table lock held. */
 static ssize_t
 native_transfer(HANDLE h, DWORD type, bool writing, void *buf, DWORD size,
                 const rb_off_t *offset)
@@ -8052,35 +8047,23 @@ native_transfer(HANDLE h, DWORD type, bool writing, void *buf, DWORD size,
 /* ReadFile/WriteFile with an explicit offset on a synchronous handle
  * still advances the file pointer. Restore it even on EOF or error. */
 static ssize_t
-disk_transfer(int fd, struct crt_file *file, bool writing, void *buf,
-              DWORD size, const rb_off_t *offset)
+disk_transfer(HANDLE h, bool writing, void *buf, DWORD size, const rb_off_t *offset)
 {
     /* An all-ones offset has special append semantics in WriteFile. */
-    if (offset && *offset < 0) {
+    if (*offset < 0) {
         errno = EINVAL;
         return -1;
     }
-    ssize_t result;
-    AcquireSRWLockExclusive(file->position);
-    if (!offset) {
-        /* Let the CRT handle translation, Ctrl-Z, append and EOF. */
-        result = writing ? _write(fd, buf, size) : _read(fd, buf, size);
+    LARGE_INTEGER zero = {0}, saved;
+    if (!SetFilePointerEx(h, zero, &saved, FILE_CURRENT)) {
+        errno = map_errno(GetLastError());
+        return -1;
     }
-    else {
-        LARGE_INTEGER zero = {0}, saved;
-        if (!SetFilePointerEx(file->handle, zero, &saved, FILE_CURRENT)) {
-            errno = map_errno(GetLastError());
-            result = -1;
-        }
-        else {
-            result = native_transfer(file->handle, file->type, writing, buf, size, offset);
-            if (!SetFilePointerEx(file->handle, saved, NULL, FILE_BEGIN) && result >= 0) {
-                errno = map_errno(GetLastError());
-                result = -1;
-            }
-        }
+    ssize_t result = native_transfer(h, FILE_TYPE_DISK, writing, buf, size, offset);
+    if (!SetFilePointerEx(h, saved, NULL, FILE_BEGIN) && result >= 0) {
+        errno = map_errno(GetLastError());
+        return -1;
     }
-    ReleaseSRWLockExclusive(file->position);
     return result;
 }
 
@@ -8089,7 +8072,7 @@ disk_transfer(int fd, struct crt_file *file, bool writing, void *buf,
  * supply the OVERLAPPED required by asynchronous pipes. Some SDKs omit
  * FileModeInformation and the FILE_SYNCHRONOUS_IO_* flags. */
 static bool
-pipe_is_overlapped(HANDLE h, bool fallback)
+pipe_is_overlapped(HANDLE h)
 {
     IO_STATUS_BLOCK iosb = {0};
     ULONG mode;
@@ -8098,11 +8081,55 @@ pipe_is_overlapped(HANDLE h, bool fallback)
         iosb.Information == sizeof(mode)) {
         return !(mode & (sync_alert | sync_nonalert));
     }
-    return fallback;
+    /* Native I/O with an OVERLAPPED also works on synchronous handles. */
+    return true;
 }
 
 #undef read
 #undef write
+static ssize_t
+crt_transfer(int fd, bool writing, void *buf, unsigned size)
+{
+    return writing ? _write(fd, buf, size) : _read(fd, buf, size);
+}
+
+/* Do not hold a Ruby lock across a pipe wait, even for synchronous CRT
+ * reads. Pin the object before dropping the lock in the caller. */
+static ssize_t
+pipe_transfer(int fd, HANDLE pinned, bool writing, void *buf, DWORD size)
+{
+    ssize_t result;
+    if ((!writing || fd == fileno(stdout) || fd == fileno(stderr)) &&
+        !pipe_is_overlapped(pinned)) {
+        HANDLE h = crt_handle(fd);
+        if (h == INVALID_HANDLE_VALUE ||
+            (compare_object_handles && !compare_object_handles(pinned, h))) {
+            errno = EBADF;
+            result = -1;
+        }
+        else {
+            result = crt_transfer(fd, writing, buf, size);
+        }
+    }
+    else {
+        for (;;) {
+            result = native_transfer(pinned, FILE_TYPE_PIPE, writing, buf, size, NULL);
+            if (!writing || result != 0) break;
+            /* A nonblocking byte pipe may accept a smaller write. */
+            size /= 2;
+            if (!size) {
+                errno = EWOULDBLOCK;
+                result = -1;
+                break;
+            }
+        }
+    }
+    int saved = errno;
+    CloseHandle(pinned);
+    errno = saved;
+    return result;
+}
+
 static ssize_t
 w32_transfer(int descriptor, bool writing, void *buf, size_t size,
              const rb_off_t *offset)
@@ -8119,87 +8146,41 @@ w32_transfer(int descriptor, bool writing, void *buf, size_t size,
     }
 
     int fd = entry.crt;
-    struct crt_file *file = crt_acquire(fd);
-    if (!file) return -1;
-    ssize_t result;
-    if (!size) {
-        result = 0;
-    }
-    else if (file->type == FILE_TYPE_DISK) {
-        result = disk_transfer(fd, file, writing, buf, (DWORD)size, offset);
-    }
-    else if (offset) {
-        errno = ESPIPE;
-        result = -1;
-    }
-    else {
-        DWORD type = file->type;
-        bool translate = !writing || type != FILE_TYPE_PIPE ||
-                         fd == fileno(stdout) || fd == fileno(stderr);
-        /* On a CRT with lossy mode reporting, avoid _dup on each read
-         * from a Ruby pipe. A synchronous replacement can use the CRT
-         * directly, which also honors its current translation mode. */
-        bool check_pipe = translate && file->overlapped_pipe && !crt_mode_roundtrips;
-        int text = translate && !check_pipe ? crt_text_mode(fd) : 0;
-        if (text < 0 && type != FILE_TYPE_PIPE) {
-            crt_release(fd);
-            return -1;
+    SRWLOCK *lock = lock_position(fd);
+    if (!lock) return -1;
+    HANDLE h = crt_handle(fd);
+    ssize_t result = -1;
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD type = GetFileType(h);
+        if (!size) {
+            result = 0;
         }
-        if (!text || type == FILE_TYPE_PIPE) {
-            /* A Ruby thread can be blocked in this pipe while another
-             * holds the GVL and calls dup or binmode on the same fd.
-             * Pin the object, then release the slot before waiting. */
-            int mode_error = errno;
-            bool overlapped = file->overlapped_pipe;
-            HANDLE original = file->handle;
+        else if (type == FILE_TYPE_DISK) {
+            /* The CRT supplies text translation, Ctrl-Z, append and EOF. */
+            result = offset ? disk_transfer(h, writing, buf, (DWORD)size, offset) :
+                              crt_transfer(fd, writing, buf, (unsigned)size);
+        }
+        else if (offset) {
+            errno = ESPIPE;
+        }
+        else if (type == FILE_TYPE_PIPE) {
             HANDLE pinned;
-            BOOL ok = DuplicateHandle(GetCurrentProcess(), original,
-                                      GetCurrentProcess(), &pinned, 0, FALSE,
-                                      DUPLICATE_SAME_ACCESS);
-            DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-            crt_release(fd);
-            if (!ok) {
-                errno = map_errno(error);
-                return -1;
+            if (DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &pinned,
+                                0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                ReleaseSRWLockExclusive(lock);
+                return pipe_transfer(fd, pinned, writing, buf, (DWORD)size);
             }
-            /* Even a mode query may wait for pending synchronous I/O.
-             * Revalidate the slot before using it as a CRT text pipe. */
-            if ((text || check_pipe) && !pipe_is_overlapped(pinned, overlapped)) {
-                file = text >= 0 ? crt_acquire(fd) : NULL;
-                bool same = file && file->type == FILE_TYPE_PIPE && file->handle == original &&
-                    (!compare_object_handles || compare_object_handles(pinned, original));
-                CloseHandle(pinned);
-                if (!same) {
-                    if (file) crt_release(fd);
-                    errno = text < 0 ? mode_error : EBADF;
-                    return -1;
-                }
-                goto crt_io;
-            }
-            DWORD len = (DWORD)size;
-            for (;;) {
-                result = native_transfer(pinned, type, writing, buf, len, NULL);
-                if (!writing || result != 0) break;
-                /* A nonblocking byte pipe may accept a smaller write. */
-                len /= 2;
-                if (!len) {
-                    errno = EWOULDBLOCK;
-                    result = -1;
-                    break;
-                }
-            }
-            int saved = errno;
-            CloseHandle(pinned);
-            errno = saved;
+            errno = map_errno(GetLastError());
+        }
+        else {
+            ReleaseSRWLockExclusive(lock);
+            result = crt_transfer(fd, writing, buf, (unsigned)size);
+            if (writing && result == -1 && errno == EINVAL)
+                errno = map_errno(GetLastError());
             return result;
         }
-      crt_io:
-        result = writing ? _write(fd, buf, (unsigned)size) :
-                           _read(fd, buf, (unsigned)size);
-        if (writing && result == -1 && errno == EINVAL)
-            errno = map_errno(GetLastError());
     }
-    crt_release(fd);
+    ReleaseSRWLockExclusive(lock);
     return result;
 }
 
@@ -9123,9 +9104,10 @@ rb_w32_fd_text_mode(int fd)
 {
     struct w32_fd entry = vfd_lookup(fd);
     if (entry.sock != INVALID_SOCKET) return 0;
-    if (!crt_acquire(entry.crt)) return -1;
+    SRWLOCK *lock = lock_position(entry.crt);
+    if (!lock) return -1;
     int text = crt_text_mode(entry.crt);
-    crt_release(entry.crt);
+    ReleaseSRWLockExclusive(lock);
     return text;
 }
 
@@ -9140,10 +9122,10 @@ rb_w32_setmode(int fd, int mode)
 {
     struct w32_fd entry = vfd_lookup(fd);
     if (entry.sock != INVALID_SOCKET) return O_BINARY;
-    struct crt_file *file = crt_acquire(entry.crt);
-    if (!file) return -1;
+    SRWLOCK *lock = lock_position(entry.crt);
+    if (!lock) return -1;
     int old = _setmode(entry.crt, mode);
-    crt_release(entry.crt);
+    ReleaseSRWLockExclusive(lock);
     return old;
 }
 
@@ -9239,7 +9221,7 @@ rb_w32_wrap_io_handle(HANDLE h, int flags)
         return -1;
     }
     /* Only the original may be inherited or used by F_GETFD/F_SETFD. */
-    return crt_adopt(copy, flags | O_NOINHERIT, false, h);
+    return crt_adopt(copy, flags | O_NOINHERIT, h);
 }
 
 /* License: Ruby's */

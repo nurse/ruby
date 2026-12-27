@@ -58,13 +58,13 @@ crt_read(VALUE self, VALUE fd)
     return rb_str_new(buf, n);
 }
 
-/* Replace a Ruby-created pipe descriptor through the CRT alone. */
+/* Replace both ends of a Ruby pipe with a synchronous CRT pipe. */
 static VALUE
-crt_replace_pipe(VALUE self, VALUE target)
+crt_replace_pipe(VALUE self, VALUE reader, VALUE writer)
 {
-    int fd = NUM2INT(target), ends[2];
+    int r = NUM2INT(reader), w = NUM2INT(writer), ends[2];
     if (_pipe(ends, 4096, _O_BINARY | _O_NOINHERIT) < 0) rb_sys_fail("_pipe");
-    int ok = _write(ends[1], "a\r\nb", 4) == 4 && _dup2(ends[0], fd) == 0;
+    int ok = _dup2(ends[0], r) == 0 && _dup2(ends[1], w) == 0;
     int error = errno;
     _close(ends[0]);
     _close(ends[1]);
@@ -184,7 +184,7 @@ Init_lowio(void)
     rb_define_module_function(m, "text?", text_p, 1);
     rb_define_module_function(m, "crt_dup2", crt_dup2, 2);
     rb_define_module_function(m, "crt_read", crt_read, 1);
-    rb_define_module_function(m, "crt_replace_pipe", crt_replace_pipe, 1);
+    rb_define_module_function(m, "crt_replace_pipe", crt_replace_pipe, 2);
     rb_define_module_function(m, "crt_handle", crt_handle_value, 1);
     rb_define_module_function(m, "handle", handle_value, 1);
     rb_define_module_function(m, "crt_inheritable?", crt_inheritable_p, 1);

@@ -104,11 +104,47 @@ class TestWin32NativeLowIO < Test::Unit::TestCase
     end
   end
 
+  def test_no_spare_fd_character_device
+    assert_separately([], <<~'RUBY', timeout: 30)
+      require "-test-/win32/lowio"
+      File.open(File::NULL, "wb") do |nul|
+        GC.disable
+        Bug::Win32::LowIO.without_spare_fd(nul.fileno) do
+          assert_equal 1, nul.syswrite("x")
+        end
+      end
+    RUBY
+  end
+
+  def test_close_on_exec_during_blocking_crt_read
+    assert_separately([], <<~'RUBY', timeout: 15)
+      require "-test-/win32/lowio"
+      native = Bug::Win32::LowIO
+      IO.pipe(binmode: true) do |reader, writer|
+        native.crt_replace_pipe(reader.fileno, writer.fileno)
+        reader.close_on_exec = true
+        native.crt_set_text(reader.fileno, true)
+        buffer = IO::Buffer.new(4)
+        thread = Thread.new { buffer.read(reader) }
+        Thread.pass until buffer.locked? || !thread.alive?
+        assert_predicate buffer, :locked?
+        # Holding the fd lock during the read would prevent reaching syswrite.
+        assert_predicate reader, :close_on_exec?
+        writer.syswrite("a\r\nb")
+        writer.close
+        assert_equal 3, thread.value
+        assert_equal "a\nb", buffer.get_string(0, 3)
+      end
+    RUBY
+  end
+
   def test_external_dup2_pipe_mode
     # IO::Buffer performs a single read without changing the CRT text mode.
     buffer = IO::Buffer.new(4)
     IO.pipe(binmode: true) do |reader, writer|
-      Native.crt_replace_pipe(reader.fileno)
+      Native.crt_replace_pipe(reader.fileno, writer.fileno)
+      writer.syswrite("a\r\nb")
+      writer.close
       Native.crt_set_text(reader.fileno, true)
       assert_equal 3, buffer.read(reader)
       assert_equal "a\nb", buffer.get_string(0, 3)

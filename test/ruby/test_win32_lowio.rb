@@ -90,6 +90,85 @@ class TestWin32LowIO < Test::Unit::TestCase
     end
   end
 
+  def test_positional_io_after_dup_chain_and_reuse
+    with_file("abcdef", "r+b") do |file|
+      with_dup(file) do |copy|
+        with_dup(copy) do |last|
+          file.seek(2)
+          fd = file.fileno
+          File.open(file.path, "r+b") {|other| file.reopen(other) }
+          assert_equal fd, file.fileno
+          assert_equal 0, file.pos
+          file.close
+          assert_equal 2, last.pwrite("XY", 4)
+          assert_equal "XY", copy.pread(2, 4)
+          assert_raise(EOFError) { last.pread(1, 6) }
+          assert_equal 2, copy.pos
+          assert_equal "c", copy.sysread(1)
+          assert_equal 3, last.pos
+        end
+      end
+    end
+  end
+
+  def test_concurrent_positional_io_after_reopen
+    with_file("0123456789", "r+b") do |file|
+      assert_separately(["-", file.path], <<~'RUBY', timeout: 30)
+        File.open(ARGV.fetch(0), "r+b") do |stream|
+          File.open(File::NULL, "r+b") do |positioned|
+            positioned.reopen(stream)
+            positioned.reopen(stream) # Already sharing the same position lock.
+            ready = Queue.new
+            worker = Thread.new do
+              ready << true
+              Array.new(256) do
+                positioned.pwrite("X", 8)
+                positioned.pread(1, 8)
+              end.join
+            end
+            ready.pop
+            bytes = Array.new(256) do
+              stream.sysseek(2)
+              stream.sysread(1)
+            end.join
+            assert_equal "X" * 256, worker.value
+            assert_equal "2" * 256, bytes
+            assert_equal 3, positioned.pos
+          end
+        end
+      RUBY
+    end
+  end
+
+  def test_concurrent_truncate_and_seek
+    with_file("0123456789", "r+b") do |file|
+      assert_separately(["-", file.path], <<~'RUBY', timeout: 30)
+        File.open(ARGV.fetch(0), "r+b") do |stream|
+          copy = stream.dup
+          stream.seek(9)
+          copy.truncate(8)
+          assert_equal 9, stream.pos
+          ready = Queue.new
+          worker = Thread.new do
+            ready << true
+            256.times {|i| copy.truncate(8 + i % 2) }
+          end
+          ready.pop
+          bytes = Array.new(256) do
+            stream.sysseek(2)
+            stream.sysread(1)
+          end.join
+          worker.value
+          assert_equal "2" * 256, bytes
+          assert_equal 3, copy.pos
+          assert_equal 9, copy.size
+        ensure
+          copy&.close
+        end
+      RUBY
+    end
+  end
+
   def test_invalid_offsets_do_not_append
     with_file("abc", "r+b") do |file|
       assert_raise(Errno::EINVAL) { file.pwrite("x", -1) }
