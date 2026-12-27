@@ -78,7 +78,7 @@ jobs:
           export CPPFLAGS='-D__USE_MINGW_ANSI_STDIO=1 -DFD_SETSIZE=2048'
           ../src/configure --disable-install-doc --disable-yjit --disable-zjit --enable-shared --without-gmp --build=x86_64-w64-mingw32 --host=x86_64-w64-mingw32 --target=x86_64-w64-mingw32 --with-ext="$EXTENSIONS" optflags=-O1 debugflags=-g0
           make -j4
-      - name: Run all 31 Windows tests
+      - name: Run all 33 Windows tests
         working-directory: build
         timeout-minutes: 12
         shell: pwsh
@@ -97,9 +97,9 @@ jobs:
           & $env:RUBY -rrbconfig -rsocket -rfcntl -r-test-/win32/lowio -e 'puts RUBY_DESCRIPTION; p RbConfig::CONFIG.values_at("CC","arch"); abort unless RUBY_PLATFORM.match?(/mswin|mingw/)'
           if ($LASTEXITCODE) { throw "Ruby failed to start or load extensions" }
           $files = [ordered]@{
-            'ruby/test_win32_lowio.rb' = 13
+            'ruby/test_win32_lowio.rb' = 14
             'ruby/test_win32_stdio.rb' = 1
-            '-ext-/win32/test_lowio.rb' = 8
+            '-ext-/win32/test_lowio.rb' = 9
             'socket/test_win32_vfd.rb' = 7
             'socket/test_win32_sockshare.rb' = 2
           }
