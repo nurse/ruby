@@ -653,8 +653,8 @@ rtc_error_handler(int e, const char *src, int line, const char *exe, const char 
 
 static CRITICAL_SECTION select_mutex;
 
-/* _dup creates an inheritable handle before we can clear its flags.
- * Allow concurrent _dup calls. Exclude CreateProcessW and explicit
+/* CRT and Winsock duplicates can be inheritable before we clear their flags.
+ * Allow concurrent duplications. Exclude CreateProcessW and explicit
  * _dup2 targets while temporary descriptors are in use. */
 static SRWLOCK inherit_lock = SRWLOCK_INIT;
 static BOOL (WINAPI *compare_object_handles)(HANDLE, HANDLE);
@@ -4914,14 +4914,25 @@ dup_socket(SOCKET source, bool inherit)
             errno = EBADF;
             continue;
         }
+        /* A duplicate can be inheritable even with WSA_FLAG_NO_HANDLE_INHERIT.
+         * Keep CreateProcessW out until the new handle has the requested flag. */
+        AcquireSRWLockShared(&inherit_lock);
         if (WSADuplicateSocketW(source, GetCurrentProcessId(), &info) == 0) {
             sock = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
                               &info, 0, flags);
         }
         if (sock == INVALID_SOCKET) {
             errno = map_errno(WSAGetLastError());
-            continue;
         }
+        else if (!SetHandleInformation((HANDLE)sock, HANDLE_FLAG_INHERIT,
+                                       inherit ? HANDLE_FLAG_INHERIT : 0)) {
+            int error = map_errno(GetLastError());
+            closesocket(sock);
+            sock = INVALID_SOCKET;
+            errno = error;
+        }
+        ReleaseSRWLockShared(&inherit_lock);
+        if (sock == INVALID_SOCKET) continue;
 
         if (data & 1) {
             struct shared_sockdata *shared = malloc(sizeof(*shared));

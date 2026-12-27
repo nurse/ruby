@@ -74,12 +74,14 @@ class TestSocket_Win32VFD < Test::Unit::TestCase
   def test_explicit_dupfd
     omit "F_DUPFD unavailable" unless defined?(Fcntl::F_DUPFD)
     Socket.pair(:INET, :STREAM, 0) do |a, b|
+      a.close_on_exec = false
       [3, VFD_BASE + 10].each do |minfd|
         copy = Socket.for_fd(a.fcntl(Fcntl::F_DUPFD, minfd))
         begin
           assert_operator copy.fileno, :>=, minfd
           assert_operator copy.fileno, :<, VFD_BASE if minfd == 3
           assert_predicate copy, :close_on_exec?
+          assert_not_predicate a, :close_on_exec?
           assert_transfer(b, copy)
         ensure
           copy.close
