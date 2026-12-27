@@ -138,6 +138,26 @@ class TestWin32NativeLowIO < Test::Unit::TestCase
     RUBY
   end
 
+  def test_binary_read_does_not_lock_crt_pipe
+    assert_separately([], <<~'RUBY', timeout: 15)
+      require "-test-/win32/lowio"
+      native = Bug::Win32::LowIO
+      IO.pipe(binmode: true) do |reader, writer|
+        native.crt_replace_pipe(reader.fileno, writer.fileno)
+        buffer = IO::Buffer.new(4)
+        thread = Thread.new { buffer.read(reader) }
+        Thread.pass until buffer.locked? || !thread.alive?
+        assert_predicate buffer, :locked?
+        # CRT _read would keep the fd lock needed by _setmode.
+        assert_false native.crt_set_text(reader.fileno, false)
+        writer.syswrite("a\r\nb")
+        writer.close
+        assert_equal 4, thread.value
+        assert_equal "a\r\nb", buffer.get_string
+      end
+    RUBY
+  end
+
   def test_external_dup2_pipe_mode
     # IO::Buffer performs a single read without changing the CRT text mode.
     buffer = IO::Buffer.new(4)

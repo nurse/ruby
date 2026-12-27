@@ -90,6 +90,18 @@ class TestWin32LowIO < Test::Unit::TestCase
     end
   end
 
+  def test_positional_io_with_exclusive_lock
+    with_file("abcdef", "r+b") do |file|
+      assert_equal 0, file.flock(File::LOCK_EX | File::LOCK_NB)
+      file.seek(2)
+      assert_equal 2, file.pwrite("XY", 4)
+      assert_equal "XY", file.pread(2, 4)
+      assert_equal 2, file.pos
+    ensure
+      file.flock(File::LOCK_UN)
+    end
+  end
+
   def test_positional_io_after_dup_chain_and_reuse
     with_file("abcdef", "r+b") do |file|
       with_dup(file) do |copy|

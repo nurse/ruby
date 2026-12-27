@@ -2689,7 +2689,7 @@ crt_handle(int fd)
 
 /* Only rb_w32_wrap_io_handle needs to remember a second, caller-owned
  * handle. Allocate pages on first use and keep their addresses stable.
- * Individual entries are protected by the descriptor's position lock. */
+ * Once published, entries are protected by the fd's position lock. */
 struct wrapped_handle {
     HANDLE copy, original;
 };
@@ -2711,6 +2711,17 @@ wrap_slot(int fd, bool create)
         }
     }
     return slots ? &slots[fd % WRAP_PAGE_SIZE] : NULL;
+}
+
+/* This fd has just been allocated by the CRT and is not public yet.
+ * Drop stale wrap metadata left by a native _close, even if the new fd
+ * happens to have the very same handle value. */
+static void
+crt_new_fd(int fd, SRWLOCK *lock)
+{
+    struct wrapped_handle *wrap = wrap_slot(fd, false);
+    if (wrap) wrap->original = NULL;
+    set_position_lock(fd, lock);
 }
 
 /* A native extension may replace the CRT fd and even reuse its HANDLE. */
@@ -2763,19 +2774,19 @@ crt_adopt(HANDLE h, int flags, HANDLE wrapped)
         return -1;
     }
     if (wrapped) {
-        SRWLOCK *lock = lock_position(fd);
         struct wrapped_handle *wrap = wrap_slot(fd, true);
         if (!wrap) {
-            ReleaseSRWLockExclusive(lock);
             _close(fd);
             errno = ENOMEM;
             return -1;
         }
         wrap->copy = h;
         wrap->original = wrapped;
-        ReleaseSRWLockExclusive(lock);
+        set_position_lock(fd, NULL);
     }
-    set_position_lock(fd, NULL);
+    else {
+        crt_new_fd(fd, NULL);
+    }
     return fd;
 }
 
@@ -2794,8 +2805,10 @@ crt_close_fd(int fd, bool detach)
         else {
             UnlockFile(h, 0, 0, LK_LEN, LK_LEN);
             constat_delete(h);
+            /* The CRT can hand fd to another thread as soon as _close
+             * frees it. Never touch its wrap entry after that point. */
+            forget_wrap(wrap, detach);
             result = _close(fd);
-            if (result == 0) forget_wrap(wrap, detach);
         }
     }
     ReleaseSRWLockExclusive(lock);
@@ -2914,7 +2927,7 @@ crt_dup_file(int fd, int minfd, bool cloexec)
         errno = error;
         copy = -1;
     }
-    if (copy >= 0) set_position_lock(copy, lock);
+    if (copy >= 0) crt_new_fd(copy, lock);
     ReleaseSRWLockShared(&inherit_lock);
     ReleaseSRWLockExclusive(lock);
     return copy;
@@ -6737,15 +6750,19 @@ rb_w32_lstati128(const char *path, struct stati128 *st)
 rb_off_t
 rb_w32_lseek(int fd, rb_off_t ofs, int whence)
 {
-    SOCKET sock = TO_SOCKET(fd);
-    if (is_socket(sock) || is_pipe(sock)) {
+    struct w32_fd entry = vfd_lookup(fd);
+    if (entry.sock != INVALID_SOCKET) {
         errno = ESPIPE;
         return -1;
     }
-    fd = vfd_file(fd);
-    SRWLOCK *lock = lock_position(fd);
+    SRWLOCK *lock = lock_position(entry.crt);
     if (!lock) return -1;
-    rb_off_t pos = _lseeki64(fd, ofs, whence);
+    HANDLE h = crt_handle(entry.crt);
+    rb_off_t pos = -1;
+    if (h != INVALID_HANDLE_VALUE) {
+        if (GetFileType(h) == FILE_TYPE_PIPE) errno = ESPIPE;
+        else pos = _lseeki64(entry.crt, ofs, whence);
+    }
     ReleaseSRWLockExclusive(lock);
     return pos;
 }
@@ -7318,7 +7335,12 @@ w32_wopen(const WCHAR *file, int oflag, int pmode)
     if ((oflag & O_TEXT) || !(oflag & O_BINARY) ||
         (!share_delete && (oflag & (O_CREAT | O_TRUNC | O_TEMPORARY)))) {
         fd = _wopen(file, oflag, pmode);
-        if (fd >= 0 && crt_fd_in_range(fd)) set_position_lock(fd, NULL);
+        if (fd >= CRT_FD_LIMIT) {
+            _close(fd);
+            errno = EMFILE;
+            return -1;
+        }
+        if (fd >= 0) crt_new_fd(fd, NULL);
         if (fd == -1) {
             switch (errno) {
               case EACCES:
@@ -7993,7 +8015,7 @@ rb_w32_close(int fd)
     return 0;
 }
 
-/* Native I/O for pipes and positional operations. A cancelled operation
+/* Native I/O for devices, pipes and positional operations. A cancelled operation
  * owns the buffer until completion. Never wait with a table lock held. */
 static ssize_t
 native_transfer(HANDLE h, DWORD type, bool writing, void *buf, DWORD size,
@@ -8093,41 +8115,47 @@ crt_transfer(int fd, bool writing, void *buf, unsigned size)
     return writing ? _write(fd, buf, size) : _read(fd, buf, size);
 }
 
-/* Do not hold a Ruby lock across a pipe wait, even for synchronous CRT
- * reads. Pin the object before dropping the lock in the caller. */
+/* The pinned handle keeps binary I/O independent of the CRT fd lock.
+ * A synchronous pipe can block even while querying its mode, so query
+ * the pinned handle first. Revalidate the fd before using the CRT. */
 static ssize_t
-pipe_transfer(int fd, HANDLE pinned, bool writing, void *buf, DWORD size)
+device_transfer(int fd, HANDLE original, HANDLE pinned, DWORD type,
+                bool writing, void *buf, DWORD size)
 {
-    ssize_t result;
-    if ((!writing || fd == fileno(stdout) || fd == fileno(stderr)) &&
-        !pipe_is_overlapped(pinned)) {
-        HANDLE h = crt_handle(fd);
-        if (h == INVALID_HANDLE_VALUE ||
-            (compare_object_handles && !compare_object_handles(pinned, h))) {
+    bool translate = type != FILE_TYPE_PIPE ||
+        ((!writing || fd == fileno(stdout) || fd == fileno(stderr)) &&
+         !pipe_is_overlapped(pinned));
+    if (translate) {
+        SRWLOCK *lock = lock_position(fd);
+        if (!lock) return -1;
+        if (crt_handle(fd) != original ||
+            (compare_object_handles && !compare_object_handles(pinned, original))) {
+            ReleaseSRWLockExclusive(lock);
             errno = EBADF;
-            result = -1;
+            return -1;
         }
-        else {
-            result = crt_transfer(fd, writing, buf, size);
-        }
-    }
-    else {
-        for (;;) {
-            result = native_transfer(pinned, FILE_TYPE_PIPE, writing, buf, size, NULL);
-            if (!writing || result != 0) break;
-            /* A nonblocking byte pipe may accept a smaller write. */
-            size /= 2;
-            if (!size) {
-                errno = EWOULDBLOCK;
-                result = -1;
-                break;
-            }
+        int text = crt_text_mode(fd);
+        ReleaseSRWLockExclusive(lock);
+        /* A lossy CRT may need a spare fd to inspect the mode. It can
+         * still perform the original I/O itself if all fds are busy. */
+        if (text < 0 && errno != EMFILE) return -1;
+        if (text != 0) {
+            ssize_t result = crt_transfer(fd, writing, buf, size);
+            if (writing && result == -1 && errno == EINVAL)
+                errno = map_errno(GetLastError());
+            return result;
         }
     }
-    int saved = errno;
-    CloseHandle(pinned);
-    errno = saved;
-    return result;
+    for (;;) {
+        ssize_t result = native_transfer(pinned, type, writing, buf, size, NULL);
+        if (!writing || type != FILE_TYPE_PIPE || result != 0) return result;
+        /* A nonblocking byte pipe may accept a smaller write. */
+        size /= 2;
+        if (!size) {
+            errno = EWOULDBLOCK;
+            return -1;
+        }
+    }
 }
 
 static ssize_t
@@ -8163,21 +8191,18 @@ w32_transfer(int descriptor, bool writing, void *buf, size_t size,
         else if (offset) {
             errno = ESPIPE;
         }
-        else if (type == FILE_TYPE_PIPE) {
+        else {
             HANDLE pinned;
             if (DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &pinned,
                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
                 ReleaseSRWLockExclusive(lock);
-                return pipe_transfer(fd, pinned, writing, buf, (DWORD)size);
+                result = device_transfer(fd, h, pinned, type, writing, buf, (DWORD)size);
+                int saved = errno;
+                CloseHandle(pinned);
+                errno = saved;
+                return result;
             }
             errno = map_errno(GetLastError());
-        }
-        else {
-            ReleaseSRWLockExclusive(lock);
-            result = crt_transfer(fd, writing, buf, (unsigned)size);
-            if (writing && result == -1 && errno == EINVAL)
-                errno = map_errno(GetLastError());
-            return result;
         }
     }
     ReleaseSRWLockExclusive(lock);
