@@ -1,0 +1,48 @@
+name: Windows I/O Ring file position
+on:
+  push:
+    branches: [ci/win32-ioring-position]
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: I/O Ring on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /tool/win32/ioring-pos.c
+      - name: Record Windows build and filesystem
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,BuildNumber,OSArchitecture
+          (Get-Item "$env:SystemRoot\System32\ntoskrnl.exe").VersionInfo.FileVersion
+          (Get-Item "$env:SystemRoot\System32\ucrtbase.dll").VersionInfo.FileVersion
+          Get-Volume -DriveLetter $env:TEMP.Substring(0,1) | Format-List DriveLetter,FileSystemType
+      - name: Build with the installed Windows SDK
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          set "ARCH=amd64"
+          if /I "%RUNNER_ARCH%"=="ARM64" set "ARCH=arm64"
+          call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" %ARCH% || exit /b 1
+          echo Windows SDK %WindowsSDKVersion%
+          cl /nologo /std:c17 /W4 /O2 /MT tool\win32\ioring-pos.c kernel32.lib || exit /b 1
+      - name: Compare current position and sequential reads
+        shell: pwsh
+        run: |
+          $rows = & .\ioring-pos.exe
+          $rc = $LASTEXITCODE
+          $rows | Out-Host
+          '### I/O Ring position measurements' >> $env:GITHUB_STEP_SUMMARY
+          '~~~~' >> $env:GITHUB_STEP_SUMMARY
+          $rows >> $env:GITHUB_STEP_SUMMARY
+          '~~~~' >> $env:GITHUB_STEP_SUMMARY
+          if ($rc -ne 0 -or !($rows -match '^SUMMARY tested=\d+ errors=0$')) { throw "Probe exit code $rc" }
