@@ -18,7 +18,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /tool/win32/ioring-pos.c
+          sparse-checkout: |
+            /tool/win32/ioring-pos.c
+            /tool/win32/ioring-atomic.c
       - name: Record Windows build and filesystem
         shell: pwsh
         run: |
@@ -35,6 +37,7 @@ jobs:
           call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" %ARCH% || exit /b 1
           echo Windows SDK %WindowsSDKVersion%
           cl /nologo /std:c17 /W4 /O2 /MT tool\win32\ioring-pos.c kernel32.lib || exit /b 1
+          cl /nologo /std:c17 /W4 /O2 /MT tool\win32\ioring-atomic.c kernel32.lib || exit /b 1
       - name: Compare current position and sequential reads
         shell: pwsh
         run: |
@@ -46,3 +49,14 @@ jobs:
           $rows >> $env:GITHUB_STEP_SUMMARY
           '~~~~' >> $env:GITHUB_STEP_SUMMARY
           if ($rc -ne 0 -or !($rows -match '^SUMMARY tested=\d+ errors=0$')) { throw "Probe exit code $rc" }
+      - name: Race a single two-request submission against a duplicate
+        shell: pwsh
+        run: |
+          $rows = & .\ioring-atomic.exe
+          $rc = $LASTEXITCODE
+          $rows | Out-Host
+          '### Two reads with DRAIN and a concurrent sequential read' >> $env:GITHUB_STEP_SUMMARY
+          '~~~~' >> $env:GITHUB_STEP_SUMMARY
+          $rows >> $env:GITHUB_STEP_SUMMARY
+          '~~~~' >> $env:GITHUB_STEP_SUMMARY
+          if ($rc -ne 0 -or !($rows -match '^SUMMARY all completions and controls checked$')) { throw "Probe exit code $rc" }
