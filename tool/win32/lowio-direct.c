@@ -223,7 +223,7 @@ static unsigned char flags(const struct ll_layout *layout,int fd)
     CHECK(addr && ll_copy(addr+offsetof(struct ll_prefix,osfile),&val,1,MEM_PRIVATE,NULL));
     return val;
 }
-static void check_flags(const struct ll_layout *l)
+static void check_flags(const struct ll_layout *l,int verbose)
 {
     HANDLE a,b;
     int plain,append,rd[2];
@@ -245,7 +245,7 @@ static void check_flags(const struct ll_layout *l)
     CHECK(_read(rd[0],buf,sizeof buf)==0);
     ne=flags(l,rd[0]);
     CHECK(!_close(rd[0]));
-    printf("FLAGS nul=%02x append=%02x pipe=%02x text=%02x ctrlz=%02x\n",n0,na,np,nt,ne);
+    if(verbose) printf("FLAGS nul=%02x append=%02x pipe=%02x text=%02x ctrlz=%02x\n",n0,na,np,nt,ne);
     CHECK(n0==0x41 && na==0x61 && np==0x19 && nt==0x99 && ne==0x9b);
 }
 static int occupied[BOUNDS];
@@ -302,12 +302,39 @@ static void stress(struct ll_layout *l)
 }
 
 static void *load_blocks[30000];
+/* Exactly one discovery per process. Setup, test output, symbols and
+ * observation of the invalid parameter handler are outside both intervals. */
+static int first(int preallocated)
+{
+    LARGE_INTEGER a,b,c,f;
+    struct ll_trial t;
+    if(preallocated) {
+        fill();
+        reset_all();
+    }
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    crt=(unsigned char *)GetModuleHandleW(L"ucrtbase.dll");
+    CHECK(crt);
+    pe=(IMAGE_NT_HEADERS *)ll_headers(crt);
+    CHECK(trial(0,&t,0));
+    QueryPerformanceCounter(&b);
+    check_flags(&t.layout,0);
+    QueryPerformanceCounter(&c);
+    printf("FIRST pre=%d rva=0x%lx stride=%lu discover_us=%.2f with_flags_us=%.2f\n",
+           preallocated,t.layout.rva,t.layout.stride,
+           1e6*(b.QuadPart-a.QuadPart)/f.QuadPart,
+           1e6*(c.QuadPart-a.QuadPart)/f.QuadPart);
+    return 0;
+}
+
 int main(int argc,char **argv)
 {
     int i,fd,other;
     struct ll_layout l={0};
     struct ll_trial bad;
     HANDLE h=GetProcessHeap();
+    if(argc==3 && !strcmp(argv[1],"--first")) return first(atoi(argv[2]));
     crt=(unsigned char *)GetModuleHandleW(L"ucrtbase.dll");
     CHECK(crt);
     pe=(IMAGE_NT_HEADERS *)ll_headers(crt);
@@ -322,7 +349,7 @@ int main(int argc,char **argv)
         CHECK(verify(m,argv[1])==0);
         return 0;
     }
-    check_flags(&l);
+    check_flags(&l,1);
     fd=_open("NUL",_O_RDONLY|_O_NOINHERIT|_O_BINARY);
     other=_open("NUL",_O_RDONLY|_O_NOINHERIT|_O_BINARY);
     CHECK(fd>=3 && other>=3);

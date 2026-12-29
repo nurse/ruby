@@ -328,3 +328,17 @@ jobs:
           Invoke-WebRequest "https://msdl.microsoft.com/download/symbols/ucrtbase.pdb/$key/ucrtbase.pdb" -OutFile "$dir\ucrtbase.pdb" -MaximumRetryCount 2 -TimeoutSec 45
           .\probe.exe $dir.FullName
           if ($LASTEXITCODE -ne 0) { throw 'could not verify with PDB' }
+
+      - name: Time the first lookup in fresh processes
+        shell: pwsh
+        run: |
+          $line = Get-Content result.txt -Raw
+          if ($line -notmatch 'LOOKUP fresh +heap=0 [^\r\n]*?(rva=0x[0-9a-f]+ stride=[0-9]+)') { throw 'missing reference' }
+          $reference = $Matches[1]
+          foreach ($i in 1..31) {
+            foreach ($pre in 0,1) {
+              $s = .\probe.exe --first $pre
+              if ($LASTEXITCODE -ne 0 -or !$s.Contains($reference)) { throw "unexpected result $s" }
+              $s
+            }
+          }
