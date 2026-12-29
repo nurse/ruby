@@ -115,7 +115,7 @@ jobs:
           cl
           ruby -v
           cl /nologo /O2 /MD ..\trial\tool\win32\lowio-layout.c /Fe:lowio-probe.exe dbghelp.lib || exit /b 1
-          lowio-probe.exe || exit /b 1
+          .\lowio-probe.exe || exit /b 1
           copy lowio-layout-data.h ..\src\win32\ || exit /b 1
           call ..\src\win32\configure.bat --disable-install-doc --disable-yjit --disable-zjit --without-gmp --with-ext="%EXTENSIONS%" || exit /b 1
           nmake incs || exit /b 1
