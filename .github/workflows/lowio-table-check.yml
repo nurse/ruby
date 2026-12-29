@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   table:
-    if: ${{ !startsWith(github.event.head_commit.message, 'host experiment:') }}
+    if: ${{ !startsWith(github.event.head_commit.message, 'fixed table:') && !startsWith(github.event.head_commit.message, 'host experiment:') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     strategy:
@@ -58,7 +58,7 @@ jobs:
           .\probe.exe $dir.FullName
           if ($LASTEXITCODE -ne 0) { throw 'could not verify with PDB' }
   native:
-    if: ${{ !startsWith(github.event.head_commit.message, 'host experiment:') }}
+    if: ${{ !startsWith(github.event.head_commit.message, 'fixed table:') && !startsWith(github.event.head_commit.message, 'host experiment:') }}
     name: Ruby x64 (${{ matrix.toolchain }})
     runs-on: windows-2022
     timeout-minutes: 45
@@ -191,7 +191,7 @@ jobs:
           if ($failures) { throw "$failures failed checks" }
           exit 0
   sample2022:
-    if: ${{ !contains(github.event.head_commit.message, 'later blocks') }}
+    if: ${{ !startsWith(github.event.head_commit.message, 'fixed table:') && !contains(github.event.head_commit.message, 'later blocks') }}
     name: Generate reference layout
     runs-on: windows-2022
     timeout-minutes: 8
@@ -259,6 +259,7 @@ jobs:
           cl /nologo /W3 /O2 /MD lowio-host.c || exit /b 1
           .\lowio-host.exe || exit /b 1
   adaptive:
+    if: ${{ !startsWith(github.event.head_commit.message, 'fixed table:') }}
     name: Observe later allocations without a helper
     runs-on: windows-2025
     timeout-minutes: 8
@@ -278,3 +279,52 @@ jobs:
           cl /nologo /W3 /O2 /MD lowio-adaptive.c dbghelp.lib || exit /b 1
           for %%i in (0 64 128 192 256 512) do .\lowio-adaptive.exe %%i || exit /b 1
           .\lowio-adaptive.exe 512 keep || exit /b 1
+  steady:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        cc: [x64, x86, ucrt64]
+        include:
+          - {os: windows-11-arm, cc: arm64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: tool/win32
+      - name: Build using the dynamic CRT
+        if: matrix.cc != 'ucrt64'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.cc }} || exit /b 1
+          cl /W3 /O2 /MD tool\win32\lowio-direct.c /Fe:probe.exe dbghelp.lib
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        if: matrix.cc == 'ucrt64'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+          update: false
+      - name: Build using MinGW UCRT64
+        if: matrix.cc == 'ucrt64'
+        shell: msys2 {0}
+        run: gcc -Wall -O2 tool/win32/lowio-direct.c -o probe.exe -ldbghelp
+      - name: Try preallocated, sparse and exhausted descriptor tables
+        shell: pwsh
+        run: |
+          $path = if ('${{ matrix.cc }}' -eq 'x86') { 'SysWOW64' } else { 'System32' }
+          (Get-Item "$env:SystemRoot\$path\ucrtbase.dll").VersionInfo.FileVersion
+          .\probe.exe | Tee-Object -FilePath result.txt
+          if ($LASTEXITCODE -ne 0) { throw 'data-only test failed' }
+      - name: Independently compare to the exact PDB
+        shell: pwsh
+        run: |
+          $line = (Get-Content result.txt -Raw)
+          if ($line -notmatch 'PDB=ucrtbase\.pdb KEY=([0-9A-F]+)') { throw 'missing key' }
+          $key = $Matches[1]
+          $dir = New-Item -ItemType Directory -Path symbols
+          Invoke-WebRequest "https://msdl.microsoft.com/download/symbols/ucrtbase.pdb/$key/ucrtbase.pdb" -OutFile "$dir\ucrtbase.pdb" -MaximumRetryCount 2 -TimeoutSec 45
+          .\probe.exe $dir.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'could not verify with PDB' }
