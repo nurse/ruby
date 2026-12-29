@@ -201,12 +201,19 @@ int main(int argc, char **argv)
     struct ll_layout info={0}, altered;
     int i,j,first,n,match=0;
     LARGE_INTEGER freq,a,b;
+    int child=argc==3 && !strcmp(argv[1],"--child");
     int prewarm=argc>1 && !strcmp(argv[1],"--prewarmed");
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&a);
     crt=(unsigned char *)GetModuleHandleW(L"ucrtbase.dll");
     CHECK(crt && ll_identity(crt,&info));
     pe=(IMAGE_NT_HEADERS *)ll_headers(crt);
+    if (child) {
+        const char *hex="0123456789abcdef";
+        CHECK(strlen(argv[2])==2*sizeof info.rsds);
+        for (i=0;i<(int)sizeof info.rsds;++i)
+            CHECK(argv[2][2*i]==hex[info.rsds[i]>>4] && argv[2][2*i+1]==hex[info.rsds[i]&15]);
+    }
     if (prewarm) {
         while(next_fd()<128) {}
         while(nfds) CHECK(!_close(testfd[--nfds]));
@@ -260,6 +267,10 @@ int main(int argc, char **argv)
     CHECK(!ll_matches(crt,&altered,65,0));
     puts("NEGATIVE none=refused ambiguous=refused image=refused stride=refused rva=refused");
     while(nfds) CHECK(!_close(testfd[--nfds]));
+    if(child) {
+        CHECK(info.stride<=120 && !(info.stride%8) && info.rva<0x400000 && !(info.rva%4));
+        return (int)(0x5a000000 | ((info.stride/8)<<20) | (info.rva/4));
+    }
     if(argc>1) {
         struct match m={0,0};
         m.rva=info.rva; m.stride=info.stride;
