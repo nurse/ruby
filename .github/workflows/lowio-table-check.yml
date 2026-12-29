@@ -1,4 +1,4 @@
-name: Windows lowio table check
+name: UCRT layout by fd block allocation
 on:
   push:
     branches: [ci/win32-lowio-table-probe]
@@ -13,6 +13,8 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
         cc: [x64, x86, ucrt64]
+        include:
+          - {os: windows-11-arm, cc: arm64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -22,9 +24,9 @@ jobs:
         if: matrix.cc != 'ucrt64'
         shell: cmd
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.cc }} || exit /b 1
-          cl /W3 /O2 /MD tool\win32\lowio-table.c /Fe:probe.exe dbghelp.lib
+          cl /W3 /O2 /MD tool\win32\lowio-layout.c /Fe:probe.exe dbghelp.lib
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
         if: matrix.cc == 'ucrt64'
         with:
@@ -34,12 +36,14 @@ jobs:
       - name: Build using MinGW UCRT64
         if: matrix.cc == 'ucrt64'
         shell: msys2 {0}
-        run: gcc -Wall -O2 tool/win32/lowio-table.c -o probe.exe -ldbghelp
-      - name: Find lowio data without symbols or disassembly
+        run: gcc -Wall -O2 tool/win32/lowio-layout.c -o probe.exe -ldbghelp
+      - name: Discover, observe CRT locks and reject invalid layouts
         shell: pwsh
         run: |
           $path = if ('${{ matrix.cc }}' -eq 'x86') { 'SysWOW64' } else { 'System32' }
           (Get-Item "$env:SystemRoot\$path\ucrtbase.dll").VersionInfo.FileVersion
+          .\probe.exe --prewarmed
+          if ($LASTEXITCODE -ne 0) { throw 'prewarmed test failed' }
           .\probe.exe | Tee-Object -FilePath result.txt
           if ($LASTEXITCODE -ne 0) { throw 'data-only test failed' }
       - name: Independently compare to the exact PDB
@@ -52,4 +56,3 @@ jobs:
           Invoke-WebRequest "https://msdl.microsoft.com/download/symbols/ucrtbase.pdb/$key/ucrtbase.pdb" -OutFile "$dir\ucrtbase.pdb" -MaximumRetryCount 2 -TimeoutSec 45
           .\probe.exe $dir.FullName
           if ($LASTEXITCODE -ne 0) { throw 'could not verify with PDB' }
-
