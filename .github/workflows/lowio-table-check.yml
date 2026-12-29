@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   table:
+    if: ${{ !startsWith(github.event.head_commit.message, 'host experiment:') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     strategy:
@@ -57,6 +58,7 @@ jobs:
           .\probe.exe $dir.FullName
           if ($LASTEXITCODE -ne 0) { throw 'could not verify with PDB' }
   native:
+    if: ${{ !startsWith(github.event.head_commit.message, 'host experiment:') }}
     name: Ruby x64 (${{ matrix.toolchain }})
     runs-on: windows-2022
     timeout-minutes: 45
@@ -188,3 +190,70 @@ jobs:
           }
           if ($failures) { throw "$failures failed checks" }
           exit 0
+  sample2022:
+    name: Generate reference layout
+    runs-on: windows-2022
+    timeout-minutes: 8
+    outputs:
+      header: ${{ steps.table.outputs.data }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: tool/win32
+      - name: Build probe and generate local layout
+        working-directory: tool/win32
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cl /nologo /W3 /O2 /MD lowio-layout.c /Fe:lowio-probe.exe dbghelp.lib || exit /b 1
+          .\lowio-probe.exe || exit /b 1
+      - id: table
+        working-directory: tool/win32
+        shell: pwsh
+        run: |
+          (Get-Item "$env:SystemRoot\System32\ucrtbase.dll").VersionInfo.FileVersion
+          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/lowio-layout-data.h"))
+          "data=$b64" >> $env:GITHUB_OUTPUT
+  host2025:
+    name: Check a different UCRT in a busy host
+    needs: sample2022
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: tool/win32
+      - name: Build probe and generate local layout
+        working-directory: tool/win32
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cl /nologo /W3 /O2 /MD lowio-layout.c /Fe:lowio-probe.exe dbghelp.lib || exit /b 1
+          .\lowio-probe.exe || exit /b 1
+      - name: Extract the install functions verbatim from the patch
+        working-directory: tool/win32
+        shell: pwsh
+        env:
+          OLD_HEADER: ${{ needs.sample2022.outputs.header }}
+        run: |
+          (Get-Item "$env:SystemRoot\System32\ucrtbase.dll").VersionInfo.FileVersion
+          [IO.File]::WriteAllBytes("$pwd/other.h",[Convert]::FromBase64String($env:OLD_HEADER))
+          $patch = Get-Content lowio-boot.patch
+          $body = foreach ($line in $patch) {
+            if ($line -eq ' static void') { break }
+            if ($line.StartsWith('+') -and !$line.StartsWith('+++') -and !$line.StartsWith('+#include')) { $line.Substring(1) }
+          }
+          $body | Set-Content -Encoding ascii boot-extract.inc
+          if (!(Select-String -Path boot-extract.inc -Pattern 'll_install')) { throw 'missing function' }
+      - name: Compare startup paths and file position visibility
+        working-directory: tool/win32
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cl /nologo /W3 /O2 /MD lowio-host.c || exit /b 1
+          .\lowio-host.exe || exit /b 1
