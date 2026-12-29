@@ -17,7 +17,7 @@ struct ll_candidate {
     SIZE_T size[MAX_OWN];
 };
 struct ll_trial {
-    int count,checked,seen,found;
+    int count,checked,seen,found,passes;
     struct ll_layout layout;
 };
 static struct ll_candidate candidates[MAX_CAND];
@@ -112,6 +112,35 @@ static int reacts(const struct ll_probe *p, const struct ll_candidate *c, DWORD 
     }
     return 1;
 }
+/* Examine the first probe with the smallest nonzero row index. A single
+ * bounded copy covers every possible stride at low fds. For high rows
+ * fall back to individual reads instead of extending beyond a block. */
+static unsigned stride_mask(const struct ll_probe *p, const struct ll_candidate *c)
+{
+    unsigned char buf[(LL_ROWS-1)*64+sizeof(intptr_t)];
+    int i,which=-1;
+    unsigned row=LL_ROWS,mask=0,delta;
+    size_t offset,len;
+    uintptr_t base;
+    for(i=0;i<p->n;++i) {
+        unsigned r=p->fd[i]%LL_ROWS;
+        if(r && r<row) { which=i; row=r; }
+    }
+    if (which<0) return 0;
+    offset=sizeof(struct ll_prefix)*row+offsetof(struct ll_prefix,osfhnd);
+    len=64*row+sizeof(intptr_t);
+    if(offset+len>LL_ROWS*sizeof(struct ll_prefix)) return ~0u;
+    base=c->ptr[which];
+    if(base>UINTPTR_MAX-offset) return 0;
+    if(!ll_copy(base+offset,buf,len,MEM_PRIVATE,NULL)) return ~0u;
+    for(delta=0;delta<=64;delta+=sizeof(void *)) {
+        intptr_t h;
+        memcpy(&h,buf+delta*row,sizeof(h));
+        if(h==p->handle[which]) mask|=1u<<(delta/sizeof(void *));
+    }
+    return mask;
+}
+
 static int trial(int use_heap,struct ll_trial *t,int alias)
 {
     int i,j,informative=0;
@@ -134,16 +163,20 @@ static int trial(int use_heap,struct ll_trial *t,int alias)
     if(use_heap && !intersect(t->seen,p.n)) goto out;
     for(i=0;i<t->seen;++i) {
         struct ll_candidate *c=&candidates[i];
+        unsigned mask;
         if(use_heap) {
             for(j=0;j<p.n && c->size[j];++j) {}
             if(j!=p.n) continue;
         }
         ++t->checked;
+        mask=stride_mask(&p,c);
         for(stride=sizeof(struct ll_prefix);stride<=sizeof(struct ll_prefix)+64;stride+=sizeof(void *)) {
             if(use_heap) {
                 for(j=0;j<p.n && c->size[j]>=LL_ROWS*stride;++j) {}
                 if(j!=p.n) continue;
             }
+            if(!(mask & (1u<<((stride-sizeof(struct ll_prefix))/sizeof(void *))))) continue;
+            ++t->passes;
             if(!reacts(&p,c,stride)) continue;
             result.rva=c->rva;
             result.stride=stride;
@@ -178,8 +211,8 @@ static LONGLONG measure(int heap,int reps,const char *label,int expected,struct 
         for(j=i;j>0 && times[j-1]>v;--j) times[j]=times[j-1];
         times[j]=v;
     }
-    printf("LOOKUP %-13s heap=%d n=%d candidates=%d checked=%d matches=%d rva=0x%lx stride=%lu reps=%d median_us=%.2f\n",
-           label,heap,t.count,t.seen,t.checked,t.found,t.layout.rva,t.layout.stride,reps,
+    printf("LOOKUP %-13s heap=%d n=%d candidates=%d checked=%d passes=%d matches=%d rva=0x%lx stride=%lu reps=%d median_us=%.2f\n",
+           label,heap,t.count,t.seen,t.checked,t.passes,t.found,t.layout.rva,t.layout.stride,reps,
            1e6*times[reps/2]/freq.QuadPart);
     return times[reps/2];
 }
@@ -238,6 +271,36 @@ static void reset_all(void)
     int i;
     for(i=3;i<BOUNDS;++i) if(occupied[i]) drop(i);
 }
+/* Stress only our own test executable; the worker never uses test fds. */
+#include <process.h>
+static volatile LONG quitting,loops;
+static unsigned __stdcall churn(void *arg)
+{
+    int n=0;
+    HANDLE heap=GetProcessHeap();
+    (void)arg;
+    while (!InterlockedCompareExchange(&quitting,0,0)) {
+        void *v=HeapAlloc(heap,0,64*(sizeof(struct ll_prefix)+sizeof(void *)));
+        int fd=_open("NUL",_O_BINARY|_O_RDONLY|_O_NOINHERIT);
+        if(!v || fd<0 || _close(fd) || !HeapFree(heap,0,v)) return 1;
+        if(++n==16) { n=0; InterlockedIncrement(&loops); }
+    }
+    return 0;
+}
+static void stress(struct ll_layout *l)
+{
+    DWORD rc;
+    HANDLE thread=(HANDLE)_beginthreadex(NULL,0,churn,NULL,0,NULL);
+    CHECK(thread);
+    while (!loops) CHECK(WaitForSingleObject(thread,1)==WAIT_TIMEOUT);
+    measure(0,31,"concurrent",1,l);
+    measure(1,31,"concurrent",1,l);
+    InterlockedExchange(&quitting,1);
+    CHECK(WaitForSingleObject(thread,5000)==WAIT_OBJECT_0 && GetExitCodeThread(thread,&rc) && !rc);
+    CloseHandle(thread);
+    printf("CHURN complete_groups_of_16=%ld\n",loops);
+}
+
 static void *load_blocks[30000];
 int main(int argc,char **argv)
 {
@@ -269,6 +332,7 @@ int main(int argc,char **argv)
     reset_all();
     measure(0,31,"all_allocated",1,&l);
     measure(1,31,"all_allocated",1,&l);
+    stress(&l);
     for(i=0;i<30000;++i) { load_blocks[i]=HeapAlloc(h,0,48+i%127); CHECK(load_blocks[i]); }
     measure(0,7,"loaded",1,&l);
     measure(1,7,"loaded",1,&l);
