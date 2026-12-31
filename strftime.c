@@ -249,16 +249,12 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 	const char *sp, *tp;
 #define TBUFSIZE 100
 	auto char tbuf[TBUFSIZE];
-	long off;
 	ptrdiff_t i;
 	int w;
 	long number;
 	VALUE year;
 	int precision, flags, colons;
 	char padding;
-#ifdef MAILHEADER_EXT
-	int sign;
-#endif
 	VALUE zone = Qnil;
 
 	/* various tables, useful in North America */
@@ -547,20 +543,11 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			continue;
 
 #ifdef MAILHEADER_EXT
-		case 'z':	/* time zone offset east of GMT e.g. -0600 */
-			if (gmt) {
-				off = 0;
-			}
-			else {
-				off = NUM2LONG(rb_funcall(vtm->utc_offset, rb_intern("round"), 0));
-			}
-			if (off < 0 || (gmt && (flags & BIT_OF(LEFT)))) {
-				off = -off;
-				sign = -1;
-			}
-			else {
-				sign = +1;
-			}
+		case 'z': {	/* time zone offset east of GMT e.g. -0600 */
+			long offset = gmt ? 0 : NUM2LONG(rb_funcall(vtm->utc_offset, rb_intern("round"), 0));
+			bool negative = offset < 0 || (gmt && (flags & BIT_OF(LEFT)));
+			long hours = offset / 3600;
+			unsigned int rest = (unsigned int)labs(offset % 3600);
 #define NEEDS_FOR_ZONE(fmt) do { \
 				const int zone_size = rb_strlen_lit(fmt); \
 				if (precision < zone_size) precision = zone_size; \
@@ -582,10 +569,10 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 				break;
 
 			case 3: /* %:::z -> +hh[:mm[:ss]] */
-				if (off % 3600 == 0) {
+				if (rest == 0) {
 					NEEDS_FOR_ZONE("+hh");
 				}
-				else if (off % 60 == 0) {
+				else if (rest % 60 == 0) {
 					NEEDS_FOR_ZONE("+hh:mm");
 				}
 				else {
@@ -597,31 +584,37 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 				format--;
 				goto unknown;
                         }
-			i = snprintf(s, endp - s, (padding == ' ' ? "%+*ld" : "%+.*ld"),
-				     precision + (padding == ' '), sign * (off / 3600));
-			if (i < 0) goto err;
-			if (sign < 0 && off < 3600) {
-				*(padding == ' ' ? s + i - 2 : s) = '-';
+			if (precision == 2 && padding != ' ' && labs(hours) < 100) {
+				*s++ = negative ? '-' : '+';
+				s = ruby_time_format_2(s, (unsigned int)labs(hours));
 			}
-			s += i;
-                        off = off % 3600;
-			if (colons == 3 && off == 0)
+			else {
+				if (labs(hours) >= 100) {
+					const int max_width = DECIMAL_SIZE_OF(long) + rb_strlen_lit("+:mm:ss");
+					NEEDS(max_width);
+				}
+				i = snprintf(s, endp - s, (padding == ' ' ? "%+*ld" : "%+.*ld"),
+				             precision + (padding == ' '), hours);
+				if (i < 0) goto err;
+				if (negative && hours == 0) {
+					*(padding == ' ' ? s + i - 2 : s) = '-';
+				}
+				s += i;
+			}
+			if (colons == 3 && rest == 0)
 				continue;
-                        if (1 <= colons)
-                            *s++ = ':';
-			i = snprintf(s, endp - s, "%02d", (int)(off / 60));
-			if (i < 0) goto err;
-			s += i;
-                        off = off % 60;
-			if (colons == 3 && off == 0)
+			if (1 <= colons)
+				*s++ = ':';
+			s = ruby_time_format_2(s, rest / 60);
+			rest %= 60;
+			if (colons == 3 && rest == 0)
 				continue;
-                        if (2 <= colons) {
-                            *s++ = ':';
-                            i = snprintf(s, endp - s, "%02d", (int)off);
-                            if (i < 0) goto err;
-                            s += i;
-                        }
+			if (2 <= colons) {
+				*s++ = ':';
+				s = ruby_time_format_2(s, rest);
+			}
 			continue;
+		}
 #endif /* MAILHEADER_EXT */
 
 		case 'Z':	/* time zone name or abbreviation */

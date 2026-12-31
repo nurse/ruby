@@ -1127,6 +1127,10 @@ class TestTime < Test::Unit::TestCase
     assert_equal("+09:00:01", t.strftime("%::z"))
     assert_equal("+09:00:01", t.strftime("%:::z"))
 
+    t = t2000.getlocal("-00:30:41")
+    assert_equal("-0030 -00:30 -00:30:41 -00:30:41", t.strftime("%z %:z %::z %:::z"))
+    assert_equal("  -0:30", t.strftime("%_7:z"))
+
     assert_equal("+0000", t2000.strftime("%z"))
     assert_equal("-0000", t2000.strftime("%-z"))
     assert_equal("-00:00", t2000.strftime("%-:z"))
