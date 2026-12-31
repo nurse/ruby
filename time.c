@@ -5427,9 +5427,7 @@ time_xmlschema(int argc, VALUE *argv, VALUE time)
         ptr = RSTRING_PTR(str);
         if (year < 0) *ptr++ = '-';
         if (width == 4) {
-            unsigned int y = (unsigned int)magnitude;
-            memcpy(ptr, pairs[y / 100], 2);
-            memcpy(ptr + 2, pairs[y % 100], 2);
+            ruby_time_format_4(ptr, (unsigned int)magnitude);
         }
         else {
             ruby_convert_to_decimals(ptr + width, magnitude);
@@ -5442,7 +5440,7 @@ time_xmlschema(int argc, VALUE *argv, VALUE time)
         ptr = RSTRING_END(str);
     }
 
-# define fill_2(c, n) (*ptr++ = (c), memcpy(ptr, pairs[(n)], 2), ptr += 2)
+# define fill_2(c, n) (*ptr++ = (c), ptr = ruby_time_format_2(ptr, (n)))
     fill_2('-', tobj->vtm.mon);
     fill_2('-', tobj->vtm.mday);
     fill_2('T', tobj->vtm.hour);

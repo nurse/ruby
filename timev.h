@@ -1,6 +1,7 @@
 #ifndef RUBY_TIMEV_H
 #define RUBY_TIMEV_H
 #include "ruby/ruby.h"
+#include "internal/bignum.h"
 
 struct vtm {
     VALUE year; /* 2000 for example.  Integer. */
@@ -43,6 +44,22 @@ typedef unsigned LONG_LONG unsigned_time_t;
 #else
 # error cannot find integer type which size is same as time_t.
 #endif
+
+/* Write two decimal digits for n < 100. */
+static inline char *
+ruby_time_format_2(char *ptr, unsigned int n)
+{
+    memcpy(ptr, ruby_decimal_digit_pairs[n], 2);
+    return ptr + 2;
+}
+
+/* Write four decimal digits for n < 10000. */
+static inline char *
+ruby_time_format_4(char *ptr, unsigned int n)
+{
+    ptr = ruby_time_format_2(ptr, n / 100);
+    return ruby_time_format_2(ptr, n % 100);
+}
 
 /* strftime.c */
 #ifdef RUBY_ENCODING_H

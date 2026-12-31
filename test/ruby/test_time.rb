@@ -1024,6 +1024,13 @@ class TestTime < Test::Unit::TestCase
     assert_equal("-0001", t.strftime("%Y"))
     assert_equal("-0001", t.strftime("%G"))
 
+    t = Time.utc(2000, 1, 1)
+    assert_equal("20 00 1999 99 52", t.strftime("%C %y %G %g %V"))
+
+    t = Time.utc(2**32 + 1, 1, 4)
+    assert_equal("4294967297 4294967297", t.strftime("%Y %G"))
+    assert_equal("4294967297", Time.utc((2**32 + 1) * 100).strftime("%C"))
+
     t = Time.utc(10000000000000000000000,1,1)
     assert_equal("<<10000000000000000000000>>", t.strftime("<<%Y>>"))
     assert_equal("<<010000000000000000000000>>", t.strftime("<<%24Y>>"))

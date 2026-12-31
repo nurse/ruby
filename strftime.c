@@ -252,7 +252,8 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 	long off;
 	ptrdiff_t i;
 	int w;
-	long y;
+	long number;
+	VALUE year;
 	int precision, flags, colons;
 	char padding;
 #ifdef MAILHEADER_EXT
@@ -434,23 +435,20 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			continue;
 
 		case 'd':	/* day of the month, 01 - 31 */
-			i = range(1, vtm->mday, 31);
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(1, vtm->mday, 31);
+			goto two_digits;
 
 		case 'H':	/* hour, 24-hour clock, 00 - 23 */
-			i = range(0, vtm->hour, 23);
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(0, vtm->hour, 23);
+			goto two_digits;
 
 		case 'I':	/* hour, 12-hour clock, 01 - 12 */
-			i = range(0, vtm->hour, 23);
-			if (i == 0)
-				i = 12;
-			else if (i > 12)
-				i -= 12;
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(0, vtm->hour, 23);
+			if (number == 0)
+				number = 12;
+			else if (number > 12)
+				number -= 12;
+			goto two_digits;
 
 		case 'j':	/* day of the year, 001 - 366 */
 			i = range(1, vtm->yday, 366);
@@ -458,14 +456,12 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			continue;
 
 		case 'm':	/* month, 01 - 12 */
-			i = range(1, vtm->mon, 12);
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(1, vtm->mon, 12);
+			goto two_digits;
 
 		case 'M':	/* minute, 00 - 59 */
-			i = range(0, vtm->min, 59);
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(0, vtm->min, 59);
+			goto two_digits;
 
 		case 'p':	/* AM or PM based on 12-hour clock */
 		case 'P':	/* am or pm based on 12-hour clock */
@@ -497,13 +493,12 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
                         continue;
 
 		case 'S':	/* second, 00 - 60 */
-			i = range(0, vtm->sec, 60);
-			FMT('0', 2, "d", (int)i);
-			continue;
+			number = range(0, vtm->sec, 60);
+			goto two_digits;
 
 		case 'U':	/* week of year, Sunday is first day of week */
-			FMT('0', 2, "d", weeknumber_v(vtm, 0));
-			continue;
+			number = weeknumber_v(vtm, 0);
+			goto two_digits;
 
 		case 'w':	/* weekday, Sunday == 0, 0 - 6 */
 			i = range(0, vtm->wday, 6);
@@ -511,8 +506,8 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			continue;
 
 		case 'W':	/* week of year, Monday is first day of week */
-			FMT('0', 2, "d", weeknumber_v(vtm, 1));
-			continue;
+			number = weeknumber_v(vtm, 1);
+			goto two_digits;
 
 		case 'x':	/* appropriate date representation */
 			STRFTIME("%m/%d/%y");
@@ -523,18 +518,32 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			continue;
 
 		case 'y':	/* year without a century, 00 - 99 */
-			i = NUM2INT(mod(vtm->year, INT2FIX(100)));
-			FMT('0', 2, "d", (int)i);
+			number = NUM2INT(mod(vtm->year, INT2FIX(100)));
+		two_digits:
+			if (FMT_PRECISION(2) == 2 && padding != ' ' && (unsigned long)number < 100) {
+				NEEDS(2);
+				s = ruby_time_format_2(s, (unsigned int)number);
+			}
+			else {
+				FMT('0', 2, "ld", number);
+			}
 			continue;
 
 		case 'Y':	/* year with century */
-                        if (FIXNUM_P(vtm->year)) {
-				long y = FIX2LONG(vtm->year);
-				FMT('0', 0 <= y ? 4 : 5, "ld", y);
-                        }
-                        else {
-				FMTV('0', 4, "d", vtm->year);
-                        }
+			year = vtm->year;
+		format_year:
+			if (!FIXNUM_P(year)) {
+				FMTV('0', 4, "d", year);
+				continue;
+			}
+			number = FIX2LONG(year);
+			if (FMT_PRECISION(4) == 4 && padding != ' ' && (unsigned long)number < 10000) {
+				NEEDS(4);
+				s = ruby_time_format_4(s, (unsigned int)number);
+			}
+			else {
+				FMT('0', number < 0 ? 5 : 4, "ld", number);
+			}
 			continue;
 
 #ifdef MAILHEADER_EXT
@@ -707,9 +716,15 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 
 
 #ifdef POSIX2_DATE
-		case 'C':
-                        FMTV('0', 2, "d", div(vtm->year, INT2FIX(100)));
+		case 'C': {
+			VALUE century = div(vtm->year, INT2FIX(100));
+			if (FIXNUM_P(century)) {
+				number = FIX2LONG(century);
+				goto two_digits;
+			}
+			FMTV('0', 2, "d", century);
 			continue;
+		}
 
 		case 'E':
 			/* POSIX locale extensions, ignored for now */
@@ -723,8 +738,8 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			goto again;
 
 		case 'V':	/* week of year according ISO 8601 */
-			FMT('0', 2, "d", iso8601wknum_v(vtm));
-			continue;
+			number = iso8601wknum_v(vtm);
+			goto two_digits;
 
 		case 'u':
 		/* ISO 8601: Weekday as a decimal number [1 (Monday) - 7] */
@@ -744,30 +759,16 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
 			 * 53, that week is in last year.
 			 * Otherwise, it's this year.
 			 */
-                        {
-                                VALUE yv = vtm->year;
-                                w = iso8601wknum_v(vtm);
-                                if (vtm->mon == 12 && w == 1)
-                                        yv = add(yv, INT2FIX(1));
-                                else if (vtm->mon == 1 && w >= 52)
-                                        yv = sub(yv, INT2FIX(1));
+			year = vtm->year;
+			w = iso8601wknum_v(vtm);
+			if (vtm->mon == 12 && w == 1)
+				year = add(year, INT2FIX(1));
+			else if (vtm->mon == 1 && w >= 52)
+				year = sub(year, INT2FIX(1));
 
-                                if (*format == 'G') {
-                                        if (FIXNUM_P(yv)) {
-                                                const long y = FIX2LONG(yv);
-                                                FMT('0', 0 <= y ? 4 : 5, "ld", y);
-                                        }
-                                        else {
-                                                FMTV('0', 4, "d", yv);
-                                        }
-                                }
-                                else {
-                                        yv = mod(yv, INT2FIX(100));
-                                        y = FIX2LONG(yv);
-                                        FMT('0', 2, "ld", y);
-                                }
-                                continue;
-                        }
+			if (*format == 'G') goto format_year;
+			number = FIX2LONG(mod(year, INT2FIX(100)));
+			goto two_digits;
 
 #endif /* ISO_DATE_EXT */
 
