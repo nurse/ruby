@@ -5417,7 +5417,6 @@ time_xmlschema(int argc, VALUE *argv, VALUE time)
     VALUE str;
     char *ptr;
 
-    const char (*pairs)[2] = ruby_decimal_digit_pairs;
     if (FIXNUM_P(tobj->vtm.year)) {
         long year = FIX2LONG(tobj->vtm.year);
         unsigned long magnitude = year < 0 ? -year : year;
@@ -5453,18 +5452,7 @@ time_xmlschema(int argc, VALUE *argv, VALUE time)
         if (fraction_digits <= TIME_SCALE_NUMDIGITS) {
             STATIC_ASSERT(time_scale_is_nsec, TIME_SCALE == 1000000000);
             unsigned int nsec = (unsigned int)NUM2LONG(subsecx);
-            /* dN is the first N digits of the nine-digit fraction. */
-            const unsigned int d1 = nsec / 100000000;
-            const unsigned int d3 = nsec / 1000000;
-            const unsigned int d5 = nsec / 10000;
-            const unsigned int d7 = nsec / 100;
-
-            /* At 2, 4, 6 or 8 digits the zone overwrites the extra digit. */
-            ptr[0] = '0' + d1;
-            if (fraction_digits >= 2) memcpy(ptr + 1, pairs[d3 - d1 * 100], 2);
-            if (fraction_digits >= 4) memcpy(ptr + 3, pairs[d5 - d3 * 100], 2);
-            if (fraction_digits >= 6) memcpy(ptr + 5, pairs[d7 - d5 * 100], 2);
-            if (fraction_digits >= 8) memcpy(ptr + 7, pairs[nsec - d7 * 100], 2);
+            ruby_time_format_nsec(ptr, nsec, (int)fraction_digits);
         }
         else {
             long w = fraction_digits - TIME_SCALE_NUMDIGITS; /* > 0 */

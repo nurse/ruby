@@ -61,6 +61,24 @@ ruby_time_format_4(char *ptr, unsigned int n)
     return ruby_time_format_2(ptr, n % 100);
 }
 
+/* Write up to nine leading digits. For 2, 4, 6 or 8 digits, the caller
+ * must allow the last pair to write one byte beyond the requested width. */
+static inline void
+ruby_time_format_nsec(char *ptr, unsigned int nsec, int digits)
+{
+    /* dN is the first N digits of the nine-digit fraction. */
+    const unsigned int d1 = nsec / 100000000;
+    const unsigned int d3 = nsec / 1000000;
+    const unsigned int d5 = nsec / 10000;
+    const unsigned int d7 = nsec / 100;
+
+    ptr[0] = '0' + d1;
+    if (digits >= 2) ruby_time_format_2(ptr + 1, d3 - d1 * 100);
+    if (digits >= 4) ruby_time_format_2(ptr + 3, d5 - d3 * 100);
+    if (digits >= 6) ruby_time_format_2(ptr + 5, d7 - d5 * 100);
+    if (digits >= 8) ruby_time_format_2(ptr + 7, nsec - d7 * 100);
+}
+
 /* strftime.c */
 #ifdef RUBY_ENCODING_H
 VALUE rb_strftime_timespec(const char *format, size_t format_len, rb_encoding *enc,

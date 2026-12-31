@@ -794,19 +794,10 @@ rb_strftime_with_timespec(VALUE ftime, const char *format, size_t format_len,
                         NEEDS(precision);
 
                         if (ts) {
-                                long subsec = ts->tv_nsec;
-                                if (9 < precision) {
-                                        snprintf(s, endp - s, "%09ld", subsec);
-                                        memset(s+9, '0', precision-9);
-                                        s += precision;
-                                }
-                                else {
-                                        int i;
-                                        for (i = 0; i < 9-precision; i++)
-                                                subsec /= 10;
-                                        snprintf(s, endp - s, "%0*ld", precision, subsec);
-                                        s += precision;
-                                }
+                                /* NEEDS leaves room for an extra digit at even widths. */
+                                ruby_time_format_nsec(s, (unsigned int)ts->tv_nsec, precision);
+                                if (precision > 9) memset(s + 9, '0', precision - 9);
+                                s += precision;
                         }
                         else {
                                 VALUE subsec = mod(timev, INT2FIX(1));

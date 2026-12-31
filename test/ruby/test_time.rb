@@ -917,6 +917,10 @@ class TestTime < Test::Unit::TestCase
     assert_equal("123456789", t.strftime("%9N"))
     assert_equal("1234567890", t.strftime("%10N"))
     assert_equal("123456789", t.strftime("%0N"))
+
+    t = Time.at(0, 123456789, :nanosecond).utc
+    assert_equal("12.1234.123456.1234567800", t.strftime("%2N.%4N.%6N.%8N%S"))
+    assert_equal("123456789000", t.strftime("%12N"))
   end
 
   def test_strftime_subsec_wide_precision
